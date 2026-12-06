@@ -324,13 +324,27 @@ pub(crate) struct ImageResampleCache {
     /// Keys drawn recently. An image is only resampled into the cache when it shows up
     /// again, so images drawn once (every video frame) never pay for caching.
     seen: VecDeque<u64>,
+    /// Images averaged down by a power of two, the source of images drawn below half
+    /// size. Unlike `entries` they do not depend on the size and position the image is
+    /// drawn at, so an image that changes its size every frame is not reduced every frame.
+    reduced: LruCache<u64, ReducedImage>,
+    reduced_bytes: usize,
+    /// Keys of images reduced recently. Like `seen`: a reduced image is kept when it is
+    /// needed again.
+    reduced_seen: VecDeque<u64>,
 }
+
+/// A reduced image and the number of times it was halved.
+pub(crate) type ReducedImage = std::sync::Arc<(Pixmap, u32)>;
 
 impl Default for ImageResampleCache {
     fn default() -> Self {
         Self {
             entries: LruCache::new(std::num::NonZeroUsize::new(8).unwrap()),
             seen: VecDeque::with_capacity(16),
+            reduced: LruCache::unbounded(),
+            reduced_bytes: 0,
+            reduced_seen: VecDeque::with_capacity(64),
         }
     }
 }
@@ -342,19 +356,53 @@ impl ImageResampleCache {
 
     /// Returns true when `key` was seen recently, remembers it otherwise.
     pub(crate) fn seen_before(&mut self, key: u64) -> bool {
-        if self.seen.contains(&key) {
+        Self::remember(&mut self.seen, key)
+    }
+
+    fn remember(seen: &mut VecDeque<u64>, key: u64) -> bool {
+        if seen.contains(&key) {
             return true;
         }
-        if self.seen.len() == self.seen.capacity() {
-            self.seen.pop_front();
+        if seen.len() == seen.capacity() {
+            seen.pop_front();
         }
-        self.seen.push_back(key);
+        seen.push_back(key);
         false
     }
 
     pub(crate) fn insert(&mut self, key: u64, pixmap: Pixmap) -> &Pixmap {
         self.entries.put(key, pixmap);
         self.entries.peek(&key).unwrap()
+    }
+
+    /// Reduced images kept per cache. A reduced image is at most a quarter of its source.
+    pub(crate) const MAX_REDUCED_BYTES: usize = 32 * 1024 * 1024;
+
+    pub(crate) fn reduced(&mut self, key: u64) -> Option<ReducedImage> {
+        self.reduced.get(&key).cloned()
+    }
+
+    /// Returns true when the image of `key` was reduced recently, remembers it otherwise.
+    pub(crate) fn reduced_before(&mut self, key: u64) -> bool {
+        Self::remember(&mut self.reduced_seen, key)
+    }
+
+    pub(crate) fn insert_reduced(&mut self, key: u64, image: ReducedImage) {
+        let size = image.0.data().len();
+        if size > Self::MAX_REDUCED_BYTES {
+            return;
+        }
+
+        self.reduced_bytes += size;
+        if let Some(replaced) = self.reduced.put(key, image) {
+            self.reduced_bytes -= replaced.0.data().len();
+        }
+        while self.reduced_bytes > Self::MAX_REDUCED_BYTES {
+            let Some((_, evicted)) = self.reduced.pop_lru() else {
+                break;
+            };
+            self.reduced_bytes -= evicted.0.data().len();
+        }
     }
 }
 
