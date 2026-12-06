@@ -5,7 +5,7 @@
 use std::fmt::Display;
 use std::io::Write;
 
-use svgrtypes::{parse_font_families, FontFamily};
+use svgrtypes::FontFamily;
 use xmlwriter::XmlWriter;
 
 use crate::parser::{AId, EId};
@@ -1470,6 +1470,22 @@ fn write_num(num: f32, buf: &mut Vec<u8>, precision: u8) {
     write!(buf, "{}", v).unwrap();
 }
 
+/// Checks that a font family name can be written without quotes:
+/// it has to be a list of CSS identifiers separated by single spaces.
+///
+/// `parse_font_families` reads any unquoted name up to the next comma,
+/// but other SVG readers follow CSS and drop a declaration like `Red/Black` or `.New York`.
+fn is_css_family_name(name: &str) -> bool {
+    let is_name_start = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
+    let is_name_char = |c: char| is_name_start(c) || c.is_ascii_digit() || c == '-';
+
+    !name.is_empty()
+        && name.split(' ').all(|word| {
+            let mut chars = word.strip_prefix('-').unwrap_or(word).chars();
+            chars.next().is_some_and(is_name_start) && chars.all(is_name_char)
+        })
+}
+
 /// Write all of the tspan attributes except for decorations.
 fn write_span(
     is_clip_path: bool,
@@ -1488,15 +1504,12 @@ fn write_span(
         FontFamily::Fantasy => "fantasy".to_string(),
         FontFamily::Named(s) => {
             // Only quote if absolutely necessary
-            match parse_font_families(s) {
-                Ok(_) => s.clone(),
-                Err(_) => {
-                    if opt.use_single_quote {
-                        format!("\"{}\"", s)
-                    } else {
-                        format!("'{}'", s)
-                    }
-                }
+            if is_css_family_name(s) {
+                s.clone()
+            } else if opt.use_single_quote {
+                format!("\"{}\"", s)
+            } else {
+                format!("'{}'", s)
             }
         }
     };
