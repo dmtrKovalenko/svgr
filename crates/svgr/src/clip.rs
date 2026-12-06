@@ -133,6 +133,7 @@ fn clip_group(
         tiny_skia::Transform::identity(),
         None,
     );
+    pixmap_pool.release(clip_pixmap);
 
     Some(())
 }

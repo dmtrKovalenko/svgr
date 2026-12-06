@@ -14,10 +14,69 @@ const DEFAULT_STATIC_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 const DEFAULT_STATIC_CACHE_INITIAL_CAPACITY: usize = 256;
 
+/// Default maximum memory for the LRU cache (256 MB)
+const DEFAULT_LRU_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default maximum memory a [`PixmapPool`] keeps for reuse (64 MB)
+const DEFAULT_POOL_MAX_IDLE_BYTES: usize = 64 * 1024 * 1024;
+
+/// A pixmap and the size of its allocation, which can be larger than the pixmap when the
+/// buffer comes from a [`PixmapPool`].
+#[derive(Debug)]
+struct PooledPixmap {
+    pixmap: Pixmap,
+    capacity: usize,
+}
+
+impl PooledPixmap {
+    fn new(pixmap: Pixmap) -> Self {
+        let size =
+            IntSize::from_wh(pixmap.width(), pixmap.height()).expect("a pixmap is never empty");
+        let data = pixmap.take();
+        let capacity = data.capacity();
+        Self {
+            pixmap: Pixmap::from_vec(data, size).expect("the data of a pixmap matches its size"),
+            capacity,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct LruCacheInternal<HashBuilder: BuildHasher = ahash::RandomState> {
-    lru: LruCache<u64, Pixmap>,
+    lru: LruCache<u64, PooledPixmap>,
     hash_builder: HashBuilder,
+    /// Memory allocated for the pixmaps in `lru`.
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl<HashBuilder: BuildHasher> LruCacheInternal<HashBuilder> {
+    fn new(lru_size: usize, hash_builder: HashBuilder) -> Option<Self> {
+        Some(Self {
+            lru: LruCache::new(std::num::NonZeroUsize::new(lru_size)?),
+            hash_builder,
+            bytes: 0,
+            max_bytes: DEFAULT_LRU_CACHE_MAX_BYTES,
+        })
+    }
+
+    /// Stores the pixmap as the most recently used entry and gives the entries that no
+    /// longer fit into the capacity or the memory budget back to the pool.
+    fn insert(&mut self, hash: u64, pixmap: PooledPixmap, pixmap_pool: &PixmapPool) {
+        self.bytes += pixmap.capacity;
+        if let Some((_, evicted)) = self.lru.push(hash, pixmap) {
+            self.bytes -= evicted.capacity;
+            pixmap_pool.release_pooled(evicted);
+        }
+
+        while self.bytes > self.max_bytes && self.lru.len() > 1 {
+            let Some((_, evicted)) = self.lru.pop_lru() else {
+                break;
+            };
+            self.bytes -= evicted.capacity;
+            pixmap_pool.release_pooled(evicted);
+        }
+    }
 }
 
 /// Statistics for cache performance monitoring.
@@ -240,7 +299,8 @@ impl StaticCacheConfig {
 ///    These are rendered once at their bounding box and cached permanently using the hash directly.
 ///    Includes a bloom filter for fast negative lookups and memory bounds to prevent unbounded growth.
 /// 2. **LRU cache**: For dynamic elements that may change between frames.
-///    Uses least-recently-used eviction when capacity is reached.
+///    Uses least-recently-used eviction when the capacity or the memory budget
+///    ([`SvgrCache::with_lru_max_bytes`], 256 MB by default) is reached.
 ///
 /// ## Optimizations for Large Repeating SVGs
 ///
@@ -475,14 +535,7 @@ impl SvgrCache {
 
     /// Creates a new cache with custom static cache configuration.
     pub fn with_static_config(lru_size: usize, config: StaticCacheConfig) -> Self {
-        let lru_cache = if lru_size > 0 {
-            Some(LruCacheInternal {
-                lru: LruCache::new(std::num::NonZeroUsize::new(lru_size).unwrap()),
-                hash_builder: ahash::RandomState::default(),
-            })
-        } else {
-            None
-        };
+        let lru_cache = LruCacheInternal::new(lru_size, ahash::RandomState::default());
 
         Self {
             lru_cache,
@@ -496,62 +549,69 @@ impl SvgrCache {
     }
 }
 
-// 2^16 = 65536x65536 which should be enough for ANY renderable canvas size
-const MAX_PIXMAP_DIMENSION_POW_2: usize = 16;
+/// A reused buffer is at most `1 / POOL_REUSE_SLACK_DIVISOR` larger than the pixmap that
+/// is asked for.
+const POOL_REUSE_SLACK_DIVISOR: usize = 4;
 
-/// This is a mutable pixmap pool which allocates queues of size classes (powers of 2) containing
-/// previously allocated and used pixmaps. They are given to the consumer as a virtual pixmap of the
-/// requested size but are always allocated as a closest power of 2 sized memory block.
+/// The pool never keeps more buffers than this, so looking for a fitting one stays cheap.
+const POOL_MAX_IDLE_PIXMAPS: usize = 64;
+
+#[derive(Debug)]
+struct IdlePixmaps {
+    /// Oldest first.
+    pixmaps: VecDeque<PooledPixmap>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+/// A pool of the buffers of pixmaps that are not in use anymore. A buffer is given to the
+/// consumer as a pixmap of the requested size when it is at least that large and not more
+/// than a quarter larger. New buffers are allocated for the requested size rounded up by
+/// at most 12.5% (to a page below 64 KB), so a layer that grows a little from frame to
+/// frame keeps its buffer.
+///
+/// The pool keeps at most [`PixmapPool::with_max_idle_bytes`] of memory (64 MB by default)
+/// and frees the buffers that were given back the longest ago first.
 #[derive(Debug)]
 pub struct PixmapPool {
     /// We guarantee that the pixmap pool is leaving longer than the memory but wrapping this in a
     /// life time is a way to much work for the fork, so sticking to the no runtime check ref
     /// instead.
-    size_classes: UnsafeCell<[VecDeque<Pixmap>; MAX_PIXMAP_DIMENSION_POW_2]>,
+    idle: UnsafeCell<IdlePixmaps>,
 }
 
 impl PixmapPool {
     /// Creates a new pixmap pool without any preallocated pixmaps.
     pub fn new() -> Self {
-        Self {
-            size_classes: UnsafeCell::new(std::array::from_fn(|_| VecDeque::new())),
-        }
+        Self::with_max_idle_bytes(DEFAULT_POOL_MAX_IDLE_BYTES)
     }
 
-    /// Creates a new pixmap pool with the specified capacity
+    /// Creates a new pixmap pool that can keep `capacity` pixmaps without growing its queue.
     pub fn new_with_capacity(capacity: usize) -> Self {
-        let size_classes = std::array::from_fn(|i| {
-            if i < 8 {
-                VecDeque::with_capacity(capacity)
-            } else {
-                VecDeque::with_capacity(capacity / 2)
-            }
-        });
+        let pool = Self::new();
+        unsafe {
+            (*pool.idle.get())
+                .pixmaps
+                .reserve(capacity.min(POOL_MAX_IDLE_PIXMAPS));
+        }
+        pool
+    }
 
+    /// Creates a new pixmap pool that keeps at most `max_bytes` of unused buffers for reuse.
+    /// The buffer that was given back last is always kept.
+    pub fn with_max_idle_bytes(max_bytes: usize) -> Self {
         Self {
-            size_classes: UnsafeCell::new(size_classes),
+            idle: UnsafeCell::new(IdlePixmaps {
+                pixmaps: VecDeque::new(),
+                bytes: 0,
+                max_bytes,
+            }),
         }
     }
 
-    fn next_power_of_2(n: u32) -> u32 {
-        1 << (32 - (n - 1).leading_zeros())
-    }
-
-    fn standard_square_size(width: u32, height: u32) -> u32 {
-        let max_dim = u32::max(width, height);
-        Self::next_power_of_2(max_dim)
-    }
-
-    fn safe_size_class_index(width: u32) -> usize {
-        let size_class = width.trailing_zeros() as usize;
-        if size_class >= MAX_PIXMAP_DIMENSION_POW_2 {
-            panic!(
-                "Can not render pixmap with a size larger than 2^{}",
-                MAX_PIXMAP_DIMENSION_POW_2
-            );
-        }
-
-        size_class
+    /// Memory of the buffers that wait for reuse.
+    pub fn idle_bytes(&self) -> usize {
+        unsafe { (*self.idle.get()).bytes }
     }
 
     fn data_len_for_size(size: IntSize) -> Option<usize> {
@@ -560,46 +620,83 @@ impl PixmapPool {
         length.checked_mul(BYTES_PER_PIXEL)
     }
 
+    /// The size of a new buffer for `len` bytes: `len` rounded up to a multiple of a
+    /// sixteenth of the next power of two, which adds at most 12.5%. Below 64 KB it is
+    /// rounded up to a page.
+    fn allocation_len(len: usize) -> usize {
+        let step = len
+            .checked_next_power_of_two()
+            .map_or(1, |power| (power / 16).max(4096));
+
+        len.checked_next_multiple_of(step).unwrap_or(len)
+    }
+
+    /// Takes the smallest idle buffer that holds `len` bytes without wasting much.
+    fn take_idle(&self, len: usize) -> Option<Vec<u8>> {
+        let idle = unsafe { &mut *self.idle.get() };
+        let max_capacity = len.saturating_add((len / POOL_REUSE_SLACK_DIVISOR).max(4096));
+
+        let (index, _) = idle
+            .pixmaps
+            .iter()
+            .enumerate()
+            .filter(|(_, idle)| idle.capacity >= len && idle.capacity <= max_capacity)
+            .min_by_key(|(_, idle)| idle.capacity)?;
+
+        let pixmap = idle.pixmaps.remove(index)?;
+        idle.bytes -= pixmap.capacity;
+        Some(pixmap.pixmap.take())
+    }
+
     pub(crate) fn take_or_allocate(&self, width: u32, height: u32) -> Option<Pixmap> {
-        let size = Self::standard_square_size(width, height);
-        let class_index = Self::safe_size_class_index(size);
-        let virtual_size = IntSize::from_wh(width, height)?;
-        let virtual_data_len = Self::data_len_for_size(virtual_size)?;
+        let size = IntSize::from_wh(width, height)?;
+        let len = Self::data_len_for_size(size)?;
 
-        let mut buffer = unsafe {
-            let size_classes = &mut *self.size_classes.get();
-            size_classes[class_index]
-                .pop_back()
-                .map(|pixmap| pixmap.take())
-        }
-        .or_else(|| {
-            let std_size = IntSize::from_wh(size, size)?;
-            let std_data_len = Self::data_len_for_size(std_size)?;
-            Some(vec![0; std_data_len])
-        })?;
+        let buffer = match self.take_idle(len) {
+            Some(mut buffer) => {
+                // The capacity is at least `len` and `u8` needs no initialization.
+                unsafe {
+                    buffer.set_len(len);
+                }
+                buffer.fill(0);
+                buffer
+            }
+            None => {
+                // Zeroed by the allocator, pages that are never drawn to stay untouched.
+                let mut buffer = vec![0; Self::allocation_len(len)];
+                buffer.truncate(len);
+                buffer
+            }
+        };
 
-        unsafe {
-            buffer.set_len(virtual_data_len);
-        }
-        buffer.fill(0);
-
-        Pixmap::from_vec(buffer, virtual_size)
+        Pixmap::from_vec(buffer, size)
     }
 
     pub(crate) fn release<'a>(&'a self, pixmap: Pixmap) -> &'a Pixmap {
-        let virtual_width = pixmap.width();
-        let virtual_height = pixmap.height();
-        let size = Self::standard_square_size(virtual_width, virtual_height);
-        let class_index = Self::safe_size_class_index(size);
+        self.release_pooled(PooledPixmap::new(pixmap))
+    }
 
-        unsafe {
-            let size_classes = &mut *self.size_classes.get();
-            size_classes[class_index].push_back(pixmap);
-            // Safe because we just pushed the pixmap and the pool is guaranteed to live longer
-            size_classes[class_index]
-                .back()
-                .expect("Failed to get back stored pixmap")
+    fn release_pooled(&self, pixmap: PooledPixmap) -> &Pixmap {
+        let idle = unsafe { &mut *self.idle.get() };
+        idle.bytes += pixmap.capacity;
+        idle.pixmaps.push_back(pixmap);
+
+        // The pixmap that was just released stays, the caller may still read it.
+        while idle.pixmaps.len() > 1
+            && (idle.bytes > idle.max_bytes || idle.pixmaps.len() > POOL_MAX_IDLE_PIXMAPS)
+        {
+            let Some(freed) = idle.pixmaps.pop_front() else {
+                break;
+            };
+            idle.bytes -= freed.capacity;
         }
+
+        // Safe because we just pushed the pixmap and the pool is guaranteed to live longer
+        &idle
+            .pixmaps
+            .back()
+            .expect("Failed to get back stored pixmap")
+            .pixmap
     }
 }
 
@@ -623,14 +720,7 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
     /// Creates a new cache with the specified LRU capacity and static caching enabled.
     /// If capacity <= 0 then only static caching is used.
     pub fn new_sized(lru_size: usize) -> Self {
-        let lru_cache = if lru_size > 0 {
-            Some(LruCacheInternal {
-                lru: LruCache::new(std::num::NonZeroUsize::new(lru_size).unwrap()),
-                hash_builder: THashBuilder::default(),
-            })
-        } else {
-            None
-        };
+        let lru_cache = LruCacheInternal::new(lru_size, THashBuilder::default());
 
         Self {
             lru_cache,
@@ -645,10 +735,7 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
     pub fn lru_only(lru_size: usize) -> Self {
         if lru_size > 0 {
             Self {
-                lru_cache: Some(LruCacheInternal {
-                    lru: LruCache::new(std::num::NonZeroUsize::new(lru_size).unwrap()),
-                    hash_builder: THashBuilder::default(),
-                }),
+                lru_cache: LruCacheInternal::new(lru_size, THashBuilder::default()),
                 static_cache: None,
                 images: Some(ImageResampleCache::default()),
                 layers: (lru_size > 0).then(LayerCache::new),
@@ -661,14 +748,7 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
     /// Creates a new cache with unlimited static cache memory.
     /// Use with caution - cache can grow unbounded for large SVGs.
     pub fn unlimited_static(lru_size: usize) -> Self {
-        let lru_cache = if lru_size > 0 {
-            Some(LruCacheInternal {
-                lru: LruCache::new(std::num::NonZeroUsize::new(lru_size).unwrap()),
-                hash_builder: THashBuilder::default(),
-            })
-        } else {
-            None
-        };
+        let lru_cache = LruCacheInternal::new(lru_size, THashBuilder::default());
 
         Self {
             lru_cache,
@@ -761,8 +841,19 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
         }
     }
 
-    fn lru(&mut self) -> Option<&mut LruCache<u64, Pixmap>> {
-        self.lru_cache.as_mut().map(|cache| &mut cache.lru)
+    /// Limits the memory of the LRU cache. The least recently used pixmaps are dropped
+    /// when the pixmaps in the cache take more than `max_bytes`, whatever the capacity is.
+    /// A pixmap larger than the limit is not cached at all.
+    pub fn with_lru_max_bytes(mut self, max_bytes: usize) -> Self {
+        if let Some(cache) = self.lru_cache.as_mut() {
+            cache.max_bytes = max_bytes;
+        }
+        self
+    }
+
+    /// Returns the memory allocated for the pixmaps in the LRU cache.
+    pub fn lru_cache_bytes(&self) -> usize {
+        self.lru_cache.as_ref().map_or(0, |cache| cache.bytes)
     }
 
     fn hash(
@@ -799,23 +890,269 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
 
         let hash = self.hash(size, transform, node)?;
 
-        if !self.lru()?.contains(&hash) {
+        // `get` marks the entry as used, so pixmaps that are drawn on every frame outlive
+        // the ones that were drawn once.
+        if self.lru_cache.as_mut()?.lru.get(&hash).is_none() {
             let pixmap = pixmap_pool.take_or_allocate(size.width(), size.height())?;
-            let pixmap = { f(pixmap, self) }?;
+            let pixmap = PooledPixmap::new({ f(pixmap, self) }?);
 
             // we basically passing down the mutable ref and getting it back
             // this is a primitive way to achieve recurisve mutable borrowing
             // without any overhead of Rc or RefCell
-            if let Some((_, cache_back)) = self.lru()?.push(hash, pixmap) {
-                pixmap_pool.release(cache_back);
+            let cache = self.lru_cache.as_mut()?;
+            if pixmap.capacity > cache.max_bytes {
+                return Some(pixmap_pool.release_pooled(pixmap));
             }
+            cache.insert(hash, pixmap, pixmap_pool);
         }
 
-        let pixmap = self.lru()?.peek(&hash)?;
-        return Some(pixmap);
+        let cached = self.lru_cache.as_ref()?.lru.peek(&hash)?;
+        Some(&cached.pixmap)
     }
 }
 
 // Safety: SvgrCache uses UnsafeCell internally for the static cache,
 // but is designed for single-threaded rendering contexts.
 unsafe impl<T: BuildHasher + Send> Send for SvgrCache<T> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MB: usize = 1024 * 1024;
+
+    fn cached<'a>(
+        cache: &'a mut SvgrCache,
+        pool: &'a PixmapPool,
+        node: u32,
+        (width, height): (u32, u32),
+        rendered: &mut usize,
+    ) -> &'a Pixmap {
+        cache
+            .with_subpixmap_cache(
+                &node,
+                tiny_skia::Transform::identity(),
+                pool,
+                IntSize::from_wh(width, height).unwrap(),
+                |mut pixmap, _| {
+                    *rendered += 1;
+                    pixmap.fill(tiny_skia::Color::from_rgba8(node as u8, 0, 0, 255));
+                    Some(pixmap)
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn pool_allocates_for_the_size_of_the_pixmap() {
+        let pool = PixmapPool::new();
+
+        // Was a 2048x2048 buffer of 16 MB.
+        let pixmap = PooledPixmap::new(pool.take_or_allocate(1920, 1080).unwrap());
+        assert_eq!(pixmap.pixmap.data().len(), 1920 * 1080 * 4);
+        assert!(pixmap.capacity >= 1920 * 1080 * 4);
+        assert!(pixmap.capacity <= 1920 * 1080 * 4 * 9 / 8);
+
+        let stripe = PooledPixmap::new(pool.take_or_allocate(1100, 50).unwrap());
+        assert!(stripe.capacity <= 1100 * 50 * 4 * 9 / 8);
+    }
+
+    #[test]
+    fn pool_reuses_a_buffer_of_a_close_size_and_clears_it() {
+        let pool = PixmapPool::new();
+
+        let mut pixmap = pool.take_or_allocate(500, 400).unwrap();
+        pixmap.fill(tiny_skia::Color::WHITE);
+        let buffer = pixmap.data().as_ptr();
+        pool.release(pixmap);
+        assert!(pool.idle_bytes() >= 500 * 400 * 4);
+
+        // A much smaller pixmap does not take the large buffer.
+        let small = pool.take_or_allocate(100, 100).unwrap();
+        assert_ne!(small.data().as_ptr(), buffer);
+
+        // A little larger or smaller one does.
+        let reused = pool.take_or_allocate(510, 400).unwrap();
+        assert_eq!(reused.data().as_ptr(), buffer);
+        assert_eq!((reused.width(), reused.height()), (510, 400));
+        assert!(reused.data().iter().all(|byte| *byte == 0));
+        assert_eq!(pool.idle_bytes(), 0);
+
+        pool.release(reused);
+        let reused = pool.take_or_allocate(450, 400).unwrap();
+        assert_eq!(reused.data().as_ptr(), buffer);
+        assert!(reused.data().iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn pool_frees_the_oldest_buffers_over_its_budget() {
+        let pool = PixmapPool::with_max_idle_bytes(2 * MB);
+
+        for _ in 0..3 {
+            let taken: Vec<_> = (0..8)
+                .map(|_| pool.take_or_allocate(512, 256).unwrap())
+                .collect();
+            for pixmap in taken {
+                pool.release(pixmap);
+            }
+            assert!(pool.idle_bytes() <= 2 * MB);
+            assert!(pool.idle_bytes() >= MB);
+        }
+
+        // A buffer over the budget stays until the next one comes back, its pixmap is in use.
+        let large = pool.take_or_allocate(1024, 1024).unwrap();
+        let released = pool.release(large);
+        assert_eq!(released.width(), 1024);
+        assert!(pool.idle_bytes() >= 4 * MB);
+        let small = pool.take_or_allocate(16, 16).unwrap();
+        pool.release(small);
+        assert!(pool.idle_bytes() <= 2 * MB);
+    }
+
+    #[test]
+    fn pool_keeps_a_bounded_number_of_buffers() {
+        let pool = PixmapPool::new();
+        let taken: Vec<_> = (0..POOL_MAX_IDLE_PIXMAPS as u32 * 2)
+            .map(|_| pool.take_or_allocate(8, 8).unwrap())
+            .collect();
+        for pixmap in taken {
+            pool.release(pixmap);
+        }
+
+        let idle = unsafe { &*pool.idle.get() };
+        assert_eq!(idle.pixmaps.len(), POOL_MAX_IDLE_PIXMAPS);
+    }
+
+    #[test]
+    fn lru_cache_stays_within_its_memory_budget() {
+        let pool = PixmapPool::with_max_idle_bytes(0);
+        let mut cache = SvgrCache::new(100).with_lru_max_bytes(4 * MB);
+        let mut rendered = 0;
+
+        // 1 MB each
+        for node in 0..20 {
+            cached(&mut cache, &pool, node, (512, 512), &mut rendered);
+            assert!(cache.lru_cache_bytes() <= 4 * MB);
+        }
+        assert_eq!(rendered, 20);
+        assert!(cache.lru_cache_bytes() >= 3 * MB);
+
+        // The last ones are still there.
+        cached(&mut cache, &pool, 19, (512, 512), &mut rendered);
+        cached(&mut cache, &pool, 18, (512, 512), &mut rendered);
+        assert_eq!(rendered, 20);
+        cached(&mut cache, &pool, 0, (512, 512), &mut rendered);
+        assert_eq!(rendered, 21);
+    }
+
+    #[test]
+    fn lru_cache_keeps_the_pixmaps_that_are_used() {
+        let pool = PixmapPool::new();
+        let mut cache = SvgrCache::new(4);
+        let mut rendered = 0;
+
+        // A layer drawn on every frame between layers that are drawn once.
+        for frame in 0..50 {
+            let pixmap = cached(&mut cache, &pool, 0, (64, 64), &mut rendered);
+            assert_eq!(pixmap.data()[..4], [0, 0, 0, 255]);
+            for node in 0..3 {
+                let node = 1 + frame * 3 + node;
+                let pixmap = cached(&mut cache, &pool, node, (64, 64), &mut rendered);
+                assert_eq!(pixmap.data()[0], node as u8);
+            }
+        }
+
+        assert_eq!(rendered, 1 + 50 * 3);
+    }
+
+    #[test]
+    fn pixmap_over_the_lru_budget_is_drawn_but_not_cached() {
+        let pool = PixmapPool::new();
+        let mut cache = SvgrCache::new(4).with_lru_max_bytes(MB);
+        let mut rendered = 0;
+
+        for _ in 0..2 {
+            let pixmap = cached(&mut cache, &pool, 7, (1024, 512), &mut rendered);
+            assert_eq!((pixmap.width(), pixmap.height()), (1024, 512));
+            assert_eq!(pixmap.data()[..4], [7, 0, 0, 255]);
+        }
+        assert_eq!(rendered, 2);
+        assert_eq!(cache.lru_cache_bytes(), 0);
+    }
+
+    #[test]
+    fn evicted_pixmaps_are_reused_by_the_pool() {
+        let pool = PixmapPool::new();
+        let mut cache = SvgrCache::new(2);
+        let mut rendered = 0;
+
+        for node in 0..10 {
+            cached(&mut cache, &pool, node, (256, 256), &mut rendered);
+        }
+
+        // Two in the cache and one that waits in the pool for the next layer.
+        assert_eq!(cache.lru_cache_bytes(), 2 * 256 * 256 * 4);
+        assert_eq!(pool.idle_bytes(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn mixed_use_keeps_the_pixels_and_the_accounting() {
+        const KB: usize = 1024;
+        // Miri runs the same sequence on smaller pixmaps.
+        let (unit, lru_budget, idle_budget, steps) = if cfg!(miri) {
+            (2, 12 * KB, 8 * KB, 60)
+        } else {
+            (8, 48 * KB, 40 * KB, 300)
+        };
+
+        let pool = PixmapPool::with_max_idle_bytes(idle_budget);
+        let mut cache = SvgrCache::new(6).with_lru_max_bytes(lru_budget);
+        let mut rendered = 0;
+        let mut seed = 0x2545_f491_u32;
+
+        for step in 0..steps {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let node = (seed >> 9) % 20;
+            // One layer is over the budget of the cache.
+            let size = if node == 19 {
+                (unit * 16, unit * 16)
+            } else {
+                (unit * (1 + node % 7), unit + node % 5 * 13)
+            };
+
+            let pixmap = cached(&mut cache, &pool, node, size, &mut rendered);
+            assert_eq!((pixmap.width(), pixmap.height()), size);
+            let color = [node as u8, 0, 0, 255];
+            assert!(pixmap
+                .data()
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| *byte == color[index % 4]));
+
+            // A temporary pixmap like the one of a nested clip path.
+            if step % 3 == 0 {
+                let temporary = pool.take_or_allocate(size.1, size.0).unwrap();
+                assert!(temporary.data().iter().all(|byte| *byte == 0));
+                pool.release(temporary);
+            }
+
+            let lru = cache.lru_cache.as_ref().unwrap();
+            let cached_bytes: usize = lru.lru.iter().map(|(_, pixmap)| pixmap.capacity).sum();
+            assert_eq!(lru.bytes, cached_bytes);
+            assert!(lru.bytes <= lru_budget);
+            assert!(lru
+                .lru
+                .iter()
+                .all(|(_, pixmap)| pixmap.capacity >= pixmap.pixmap.data().len()));
+
+            let idle = unsafe { &*pool.idle.get() };
+            let idle_bytes: usize = idle.pixmaps.iter().map(|pixmap| pixmap.capacity).sum();
+            assert_eq!(idle.bytes, idle_bytes);
+            assert!(idle.pixmaps.len() == 1 || idle.bytes <= idle_budget);
+        }
+
+        // Layers were evicted and drawn again.
+        assert!(rendered > 20);
+        assert!(rendered < steps);
+    }
+}
