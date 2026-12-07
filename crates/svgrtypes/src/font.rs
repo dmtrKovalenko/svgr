@@ -52,25 +52,34 @@ impl<'a> Stream<'a> {
 
         while !self.at_end() {
             self.skip_spaces();
+            if self.at_end() {
+                break;
+            }
 
             let family = {
                 let ch = self.curr_byte()?;
                 if ch == b'\'' || ch == b'\"' {
                     let res = self.parse_quoted_string()?;
+                    self.skip_spaces();
                     FontFamily::Named(res.to_string())
                 } else {
-                    let mut idents = vec![];
+                    // Everything up to the next comma is one family name. Real font names
+                    // are not always CSS identifiers (`.New York`, `Source Sans 3`,
+                    // `Noto Sans 日本語`), so any character is accepted, except a quote:
+                    // a name is either quoted or not.
+                    let start = self.pos();
+                    self.skip_bytes(|_, c| c != b',');
+                    let name = self.slice_back(start);
 
-                    while let Some(c) = self.chars().next() {
-                        if c != ',' {
-                            idents.push(self.consume_ascii_ident().to_string());
-                            self.skip_spaces();
-                        } else {
-                            break;
-                        }
+                    if let Some(quote) = name.find(['\'', '"']) {
+                        return Err(Error::UnexpectedData(self.calc_char_pos_at(start + quote)));
                     }
 
-                    let joined = idents.join(" ");
+                    let joined = name
+                        .split([' ', '\t', '\n', '\r'])
+                        .filter(|word| !word.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
 
                     // TODO: No CSS keyword must be matched as a family name...
                     match joined.as_str() {
@@ -95,6 +104,7 @@ impl<'a> Stream<'a> {
             }
         }
 
+        // Skip empty items, like in `a,,b`.
         let families = families
             .into_iter()
             .filter(|f| match f {
@@ -278,12 +288,59 @@ mod tests {
             }
         )
     }
-    font_family_err!(font_family_err_1, "Red/Black, sans-serif", "invalid ident");
-    font_family_err!(font_family_err_2, "\"Lucida\" Grande, sans-serif", "unexpected data at position 10");
-    font_family_err!(font_family_err_3, "Ahem!, sans-serif", "invalid ident");
-    font_family_err!(font_family_err_4, "test@foo, sans-serif", "invalid ident");
-    font_family_err!(font_family_err_5, "#POUND, sans-serif", "invalid ident");
-    font_family_err!(font_family_err_6, "Hawaii 5-0, sans-serif", "invalid ident");
+    font_family_err!(font_family_err_1, "\"Lucida\" Grande, sans-serif", "unexpected data at position 10");
+    font_family_err!(font_family_err_2, "Lucida \"Grande\", sans-serif", "unexpected data at position 8");
+    font_family_err!(font_family_err_3, "Arial, Lucida's, sans-serif", "unexpected data at position 14");
+    font_family_err!(font_family_err_4, "日本語 'フォント'", "unexpected data at position 5");
+    font_family_err!(font_family_err_5, "'Times New Roman", "unexpected end of stream");
+
+    // An unquoted name is everything up to the next comma. These names are not
+    // CSS identifiers and made the parser loop forever.
+    font_family!(font_family_17, ".New York", vec![named!(".New York")]);
+    font_family!(font_family_18, ".New York, \"Helvetica Neue\", sans-serif",
+        vec![named!(".New York"), named!("Helvetica Neue"), SANS_SERIF]);
+    font_family!(font_family_19, ".SF NS Text,.AppleSystemUIFont", vec![named!(".SF NS Text"), named!(".AppleSystemUIFont")]);
+    font_family!(font_family_20, "Red/Black, sans-serif", vec![named!("Red/Black"), SANS_SERIF]);
+    font_family!(font_family_21, "Ahem!, sans-serif", vec![named!("Ahem!"), SANS_SERIF]);
+    font_family!(font_family_22, "test@foo, sans-serif", vec![named!("test@foo"), SANS_SERIF]);
+    font_family!(font_family_23, "#POUND, sans-serif", vec![named!("#POUND"), SANS_SERIF]);
+    font_family!(font_family_24, "A&B, C++, Font (Bold), a.b", vec![named!("A&B"), named!("C++"), named!("Font (Bold)"), named!("a.b")]);
+    font_family!(font_family_25, "S\u{f8}hne", vec![named!("S\u{f8}hne")]);
+    font_family!(font_family_26, "\u{e9}", vec![named!("\u{e9}")]);
+    font_family!(font_family_27, "Noto Sans 日本語, serif", vec![named!("Noto Sans 日本語"), SERIF]);
+    font_family!(font_family_28, "  Noto   Sans\t日本語  ,\n monospace ", vec![named!("Noto Sans 日本語"), MONOSPACE]);
+    font_family!(font_family_29, "Hawaii 5-0, sans-serif", vec![named!("Hawaii 5-0"), SANS_SERIF]);
+    font_family!(font_family_30, "Source Sans 3, 3M Font, 123", vec![named!("Source Sans 3"), named!("3M Font"), named!("123")]);
+    font_family!(font_family_31, "-apple-system, BlinkMacSystemFont", vec![named!("-apple-system"), named!("BlinkMacSystemFont")]);
+    font_family!(font_family_32, "a,,b", vec![named!("a"), named!("b")]);
+    font_family!(font_family_33, "a,", vec![named!("a")]);
+    font_family!(font_family_34, "a, ", vec![named!("a")]);
+    font_family!(font_family_35, " , a , ,", vec![named!("a")]);
+    font_family!(font_family_36, ",", vec![]);
+    font_family!(font_family_37, "   ", vec![]);
+    font_family!(font_family_38, " \t\r\n", vec![]);
+    font_family!(font_family_39, "sans-serif, ", vec![SANS_SERIF]);
+    font_family!(font_family_41, "'Noto Sans' , \"Arial\"\t, serif ", vec![named!("Noto Sans"), named!("Arial"), SERIF]);
+    font_family!(font_family_40, "Sans-Serif, 'serif', sans serif", vec![named!("Sans-Serif"), named!("serif"), named!("sans serif")]);
+
+    // The parser has to stop on every input, whatever it returns.
+    #[test]
+    fn font_family_always_terminates() {
+        let pieces = [
+            "", " ", ",", ".", "'", "\"", "\\", "a", "0", "-", "_", "&", "+", "(", "/", "\u{f8}", "日", "\t",
+        ];
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    let text = format!("{a}{b}{c}");
+                    if let Ok(families) = parse_font_families(&text) {
+                        // At most one family per comma separated item.
+                        assert!(families.len() <= text.split(',').count(), "{text:?}");
+                    }
+                }
+            }
+        }
+    }
 
     impl<'a> FontShorthand<'a> {
         fn new(font_style: Option<&'a str>, font_variant: Option<&'a str>, font_weight: Option<&'a str>,

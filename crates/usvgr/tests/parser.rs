@@ -545,6 +545,48 @@ fn path_transform_in_svg() {
 }
 
 #[test]
+fn font_family_that_is_not_a_css_identifier() {
+    // A leading dot, as in the names of the macOS system fonts, made the
+    // font-family parser loop forever.
+    let svg = "
+    <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>
+        <text x='10' y='50' font-family='.New York, Noto Sans 日本語, Red/Black, Noto Sans'>Text</text>
+    </svg>
+    ";
+
+    let mut fontdb = usvgr::fontdb::Database::new();
+    fontdb.load_fonts_dir("../svgr/tests/fonts");
+
+    let tree = usvgr::Tree::from_str(&svg, &usvgr::Options::default(), &fontdb).unwrap();
+    let usvgr::Node::Text(text) = &tree.root().children()[0] else {
+        panic!("expected a text node");
+    };
+
+    let named = |name: &str| usvgr::FontFamily::Named(name.to_string());
+    assert_eq!(
+        text.chunks()[0].spans()[0].font().families(),
+        [
+            named(".New York"),
+            named("Noto Sans 日本語"),
+            named("Red/Black"),
+            named("Noto Sans")
+        ]
+    );
+
+    // The text falls back to the family that is installed.
+    assert!(text.flattened().has_children());
+
+    // Only names made of CSS identifiers are written without quotes.
+    let xml_opt = usvgr::WriteOptions {
+        preserve_text: true,
+        ..Default::default()
+    };
+    assert!(tree
+        .to_string(&xml_opt)
+        .contains(r#"font-family="'.New York', Noto Sans 日本語, 'Red/Black', Noto Sans""#));
+}
+
+#[test]
 fn custom_font_resolver() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
