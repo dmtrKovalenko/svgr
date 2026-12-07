@@ -154,9 +154,21 @@ pub fn draw_raster(
         quality = tiny_skia::FilterQuality::Nearest;
     }
 
+    let target = match cache.images {
+        Some(_) => ResampleTarget::new(img, &view_box, rect, ts, quality, transform, pixmap),
+        None => None,
+    };
+    if let (Some(target), Some(images)) = (&target, cache.images.as_mut()) {
+        if let Some(resampled) = images.get(target.key, img) {
+            target.draw(resampled, pixmap);
+            return Some(());
+        }
+    }
+
     // The bicubic filter reads 4x4 source pixels around each sample. Below half size it
     // skips source pixels, which shows as moire and shimmer. An image drawn smaller than
     // that is first averaged down by a power of two, and the filter does the rest.
+    // An image drawn from its resampled copy above does not need its source.
     let reduced = (quality != tiny_skia::FilterQuality::Nearest)
         .then(|| reduction_shift(ts, transform))
         .flatten()
@@ -174,13 +186,12 @@ pub fn draw_raster(
     let mut paint = tiny_skia::Paint::default();
     paint.shader = pattern;
 
-    if let Some(images) = cache.images.as_mut() {
-        if draw_resampled(
-            img, &view_box, rect, ts, quality, &paint, transform, pixmap, images,
-        )
-        .is_some()
-        {
-            return Some(());
+    if let (Some(target), Some(images)) = (&target, cache.images.as_mut()) {
+        if images.seen_before(target.key) {
+            if let Some(resampled) = target.resample(rect, &paint) {
+                target.draw(images.insert(target.key, img, resampled), pixmap);
+                return Some(());
+            }
         }
     }
 
@@ -199,10 +210,14 @@ pub fn draw_raster(
 /// filtered: the filter then scales it by a factor in `(0.5, 1]`. `None` at half size
 /// and above, where the filter alone reads every source pixel.
 fn reduction_shift(ts: tiny_skia::Transform, transform: tiny_skia::Transform) -> Option<u32> {
-    let scale_x = ts.sx * transform.sx.hypot(transform.ky);
-    let scale_y = ts.sy * transform.kx.hypot(transform.sy);
-    // The less reduced axis decides, so no axis loses detail the filter would keep.
-    let scale = scale_x.max(scale_y);
+    // The image pixel grid to the canvas: `transform` after the scale of `ts`.
+    let (a, b) = (transform.sx * ts.sx, transform.ky * ts.sx);
+    let (c, d) = (transform.kx * ts.sy, transform.sy * ts.sy);
+    // The less reduced direction decides, so no direction loses detail the filter would
+    // keep. That is the largest singular value: the longer axis of a scaled or rotated
+    // image, and the longer diagonal of a skewed one.
+    let (x, y) = (a * a + b * b, c * c + d * d);
+    let scale = ((x + y + (x - y).hypot(2.0 * (a * c + b * d))) / 2.0).sqrt();
     if !(scale > 0.0 && scale < 0.5) {
         return None;
     }
@@ -228,6 +243,9 @@ fn reduced_image(
     images: Option<&mut crate::cache::ImageResampleCache>,
 ) -> Option<Arc<(tiny_skia::Pixmap, u32)>> {
     use std::hash::{Hash, Hasher};
+
+    #[cfg(test)]
+    REDUCTIONS.set(REDUCTIONS.get() + 1);
 
     let max_shift = raster.width().min(raster.height()).max(1).ilog2();
     let shift = shift.min(max_shift);
@@ -259,12 +277,12 @@ fn reduced_image(
         .hash(&mut hasher);
     let key = hasher.finish();
 
-    if let Some(reduced) = images.reduced(key) {
+    if let Some(reduced) = images.reduced(key, img) {
         return Some(reduced);
     }
     let reduced = Arc::new((box_reduce(raster, shift)?, shift));
     if images.reduced_before(key) {
-        images.insert_reduced(key, reduced.clone());
+        images.insert_reduced(key, img, reduced.clone());
     }
     Some(reduced)
 }
@@ -316,93 +334,121 @@ fn box_reduce(src: tiny_skia::PixmapRef, shift: u32) -> Option<tiny_skia::Pixmap
     Some(dst)
 }
 
-/// Draws an image that is drawn at the same size and sub-pixel position as before from
-/// its resampled copy. Returns `None` when the image has to be drawn directly: its
-/// transform rotates or skews it, it is not on the canvas or it was not drawn like this
-/// recently.
-#[allow(clippy::too_many_arguments)]
-fn draw_resampled(
-    img: &Arc<usvgr::PreloadedImageData>,
-    view_box: &usvgr::ViewBox,
-    rect: tiny_skia::NonZeroRect,
-    ts: tiny_skia::Transform,
-    quality: tiny_skia::FilterQuality,
-    paint: &tiny_skia::Paint,
-    transform: tiny_skia::Transform,
-    pixmap: &mut tiny_skia::PixmapMut,
-    images: &mut crate::cache::ImageResampleCache,
-) -> Option<()> {
-    use std::hash::{Hash, Hasher};
+/// Where an image lands on the canvas and the key of its resampled copy: the image at
+/// that size and sub-pixel position.
+struct ResampleTarget {
+    key: u64,
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    /// The canvas transform relative to `left` and `top`.
+    local: tiny_skia::Transform,
+    clip: Option<tiny_skia::Rect>,
+}
 
-    if transform.kx != 0.0 || transform.ky != 0.0 || transform.sx <= 0.0 || transform.sy <= 0.0 {
-        return None;
-    }
+impl ResampleTarget {
+    /// `None` when the image has to be drawn directly: its transform rotates or skews it
+    /// or it is not on the canvas.
+    fn new(
+        img: &Arc<usvgr::PreloadedImageData>,
+        view_box: &usvgr::ViewBox,
+        rect: tiny_skia::NonZeroRect,
+        ts: tiny_skia::Transform,
+        quality: tiny_skia::FilterQuality,
+        transform: tiny_skia::Transform,
+        pixmap: &tiny_skia::PixmapMut,
+    ) -> Option<Self> {
+        use std::hash::{Hash, Hasher};
 
-    let clip = view_box.aspect.slice.then(|| view_box.rect.to_rect());
-    let mut bounds = rect.to_rect().transform(transform)?;
-    if let Some(clip) = clip {
-        bounds = bounds.intersect(&clip.transform(transform)?)?;
-    }
-
-    // Only the part on the canvas is resampled.
-    let left = bounds.left().floor().max(0.0);
-    let top = bounds.top().floor().max(0.0);
-    let right = bounds.right().ceil().min(pixmap.width() as f32);
-    let bottom = bounds.bottom().ceil().min(pixmap.height() as f32);
-    if left >= right || top >= bottom {
-        return None;
-    }
-    let width = (right - left) as u32;
-    let height = (bottom - top) as u32;
-
-    // The resampled pixels only depend on where the image lands relative to a whole pixel.
-    let local = tiny_skia::Transform::from_translate(-left, -top).pre_concat(transform);
-
-    let mut hasher = usvgr::ahash::AHasher::default();
-    img.id.hash(&mut hasher);
-    (
-        Arc::as_ptr(img) as usize,
-        img.data.len(),
-        img.width,
-        img.height,
-    )
-        .hash(&mut hasher);
-    (width, height, quality as u8, view_box.aspect.slice).hash(&mut hasher);
-    for value in [
-        local.sx, local.sy, local.tx, local.ty, ts.sx, ts.sy, ts.tx, ts.ty,
-    ] {
-        value.to_bits().hash(&mut hasher);
-    }
-    if let Some(clip) = clip {
-        for value in [clip.x(), clip.y(), clip.width(), clip.height()] {
-            value.to_bits().hash(&mut hasher);
-        }
-    }
-    let key = hasher.finish();
-
-    if images.get(key).is_none() {
-        if !images.seen_before(key) {
+        if transform.kx != 0.0 || transform.ky != 0.0 || transform.sx <= 0.0 || transform.sy <= 0.0
+        {
             return None;
         }
 
-        let mut resampled = tiny_skia::Pixmap::new(width, height)?;
-        let mut resampled_mut = resampled.as_mut();
-        let mask = clip.and_then(|clip| resampled_mut.create_rect_mask(local, clip));
-        resampled_mut.fill_rect(rect.to_rect(), paint, local, mask.as_ref());
-        images.insert(key, resampled);
+        let clip = view_box.aspect.slice.then(|| view_box.rect.to_rect());
+        let mut bounds = rect.to_rect().transform(transform)?;
+        if let Some(clip) = clip {
+            bounds = bounds.intersect(&clip.transform(transform)?)?;
+        }
+
+        // Only the part on the canvas is resampled.
+        let left = bounds.left().floor().max(0.0);
+        let top = bounds.top().floor().max(0.0);
+        let right = bounds.right().ceil().min(pixmap.width() as f32);
+        let bottom = bounds.bottom().ceil().min(pixmap.height() as f32);
+        if left >= right || top >= bottom {
+            return None;
+        }
+        let width = (right - left) as u32;
+        let height = (bottom - top) as u32;
+
+        // The resampled pixels only depend on where the image lands relative to a whole pixel.
+        let local = tiny_skia::Transform::from_translate(-left, -top).pre_concat(transform);
+
+        let mut hasher = usvgr::ahash::AHasher::default();
+        img.id.hash(&mut hasher);
+        (
+            Arc::as_ptr(img) as usize,
+            img.data.len(),
+            img.width,
+            img.height,
+        )
+            .hash(&mut hasher);
+        (width, height, quality as u8, view_box.aspect.slice).hash(&mut hasher);
+        for value in [
+            local.sx, local.sy, local.tx, local.ty, ts.sx, ts.sy, ts.tx, ts.ty,
+        ] {
+            value.to_bits().hash(&mut hasher);
+        }
+        if let Some(clip) = clip {
+            for value in [clip.x(), clip.y(), clip.width(), clip.height()] {
+                value.to_bits().hash(&mut hasher);
+            }
+        }
+
+        Some(Self {
+            key: hasher.finish(),
+            left: left as i32,
+            top: top as i32,
+            width,
+            height,
+            local,
+            clip,
+        })
     }
-    let resampled = images.get(key)?;
 
-    pixmap.fast_draw_pixmap(
-        left as i32,
-        top as i32,
-        resampled.as_ref(),
-        &tiny_skia::PixmapPaint::default(),
-        tiny_skia::Transform::identity(),
-        None,
-    );
+    /// Draws the image with `paint` into a pixmap of the size it has on the canvas.
+    fn resample(
+        &self,
+        rect: tiny_skia::NonZeroRect,
+        paint: &tiny_skia::Paint,
+    ) -> Option<tiny_skia::Pixmap> {
+        let mut resampled = tiny_skia::Pixmap::new(self.width, self.height)?;
+        let mut resampled_mut = resampled.as_mut();
+        let mask = self
+            .clip
+            .and_then(|clip| resampled_mut.create_rect_mask(self.local, clip));
+        resampled_mut.fill_rect(rect.to_rect(), paint, self.local, mask.as_ref());
+        Some(resampled)
+    }
 
-    Some(())
+    fn draw(&self, resampled: &tiny_skia::Pixmap, pixmap: &mut tiny_skia::PixmapMut) {
+        pixmap.fast_draw_pixmap(
+            self.left,
+            self.top,
+            resampled.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls of `reduced_image` on this thread.
+    static REDUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -451,6 +497,128 @@ mod tests {
         // Another level of the same image is another entry.
         let quarter = reduced_image(&img, raster, 2, Some(&mut images)).unwrap();
         assert_eq!((quarter.0.width(), quarter.1), (16, 2));
+    }
+
+    fn flat_image(id: &str, size: u32, value: u8) -> Arc<usvgr::PreloadedImageData> {
+        Arc::new(usvgr::PreloadedImageData {
+            data: vec![value; (size * size * 4) as usize].into(),
+            width: size,
+            height: size,
+            id: id.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_new_image_with_a_reused_id_is_not_drawn_from_the_old_one() {
+        // Every frame is a new image with the id and the size of the one before, which
+        // was freed: the allocator hands out the same addresses again.
+        let mut images = crate::cache::ImageResampleCache::default();
+        for frame in 0..50u8 {
+            let img = flat_image("frame", 64, frame);
+            let raster = tiny_skia::PixmapRef::from_bytes(&img.data, 64, 64).unwrap();
+            for _ in 0..3 {
+                let reduced = reduced_image(&img, raster, 1, Some(&mut images)).unwrap();
+                assert_eq!(reduced.0.data()[0], frame);
+            }
+        }
+
+        let view_box = usvgr::ViewBox {
+            rect: usvgr::NonZeroRect::from_xywh(0.0, 0.0, 16.0, 16.0).unwrap(),
+            aspect: usvgr::AspectRatio::default(),
+        };
+        let mut cache = SvgrCache::new(0);
+        for frame in 0..50u8 {
+            // Opaque, so the value is the same premultiplied.
+            let mut img = flat_image("frame", 64, frame);
+            for pixel in Arc::get_mut(&mut img)
+                .unwrap()
+                .data
+                .to_mut()
+                .chunks_exact_mut(4)
+            {
+                pixel[3] = 255;
+            }
+            for _ in 0..3 {
+                let mut pixmap = tiny_skia::Pixmap::new(16, 16).unwrap();
+                draw_raster(
+                    &img,
+                    view_box,
+                    usvgr::ImageRendering::OptimizeQuality,
+                    tiny_skia::Transform::identity(),
+                    &mut pixmap.as_mut(),
+                    &mut cache,
+                );
+                assert_eq!(pixmap.pixel(8, 8).unwrap().red(), frame);
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_drawn_from_its_resampled_copy_is_not_reduced() {
+        let img = flat_image("fixed", 64, 255);
+        let view_box = usvgr::ViewBox {
+            rect: usvgr::NonZeroRect::from_xywh(0.0, 0.0, 16.0, 16.0).unwrap(),
+            aspect: usvgr::AspectRatio::default(),
+        };
+        let mut cache = SvgrCache::new(0);
+        let mut pixmap = tiny_skia::Pixmap::new(16, 16).unwrap();
+        let mut draw = |cache: &mut SvgrCache| {
+            let before = REDUCTIONS.get();
+            draw_raster(
+                &img,
+                view_box,
+                usvgr::ImageRendering::OptimizeQuality,
+                tiny_skia::Transform::identity(),
+                &mut pixmap.as_mut(),
+                cache,
+            );
+            REDUCTIONS.get() - before
+        };
+
+        // The first two draws need the reduced image, the second one keeps what it
+        // resampled from it.
+        assert_eq!(draw(&mut cache), 1);
+        assert_eq!(draw(&mut cache), 1);
+        for _ in 0..5 {
+            assert_eq!(draw(&mut cache), 0);
+        }
+    }
+
+    #[test]
+    fn many_images_in_a_frame_are_all_kept() {
+        let imgs: Vec<_> = (0..200)
+            .map(|i| flat_image(&format!("grid-{i}"), 8, 255))
+            .collect();
+        let mut images = crate::cache::ImageResampleCache::default();
+        let mut frame = |images: &mut crate::cache::ImageResampleCache| -> Vec<_> {
+            imgs.iter()
+                .map(|img| {
+                    let raster = tiny_skia::PixmapRef::from_bytes(&img.data, 8, 8).unwrap();
+                    reduced_image(img, raster, 1, Some(images)).unwrap()
+                })
+                .collect()
+        };
+
+        frame(&mut images);
+        let second = frame(&mut images);
+        let third = frame(&mut images);
+        assert!(second.iter().zip(&third).all(|(a, b)| Arc::ptr_eq(a, b)));
+    }
+
+    #[test]
+    fn a_skewed_image_is_not_reduced_below_its_longest_stretch() {
+        // Both columns are 0.48 long, but the diagonal is drawn at 0.68 of its size.
+        let skewed = tiny_skia::Transform::from_row(0.34, 0.34, 0.34, 0.34001, 0.0, 0.0);
+        assert_eq!(
+            reduction_shift(tiny_skia::Transform::identity(), skewed),
+            None
+        );
+        // Sheared to a quarter of its size along one direction only.
+        let sheared = tiny_skia::Transform::from_row(0.25, 0.0, 1.0, 0.25, 0.0, 0.0);
+        assert_eq!(
+            reduction_shift(tiny_skia::Transform::identity(), sheared),
+            None
+        );
     }
 
     #[test]
