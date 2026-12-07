@@ -574,9 +574,9 @@ struct IdlePixmaps {
 /// and frees the buffers that were given back the longest ago first.
 #[derive(Debug)]
 pub struct PixmapPool {
-    /// We guarantee that the pixmap pool is leaving longer than the memory but wrapping this in a
-    /// life time is a way to much work for the fork, so sticking to the no runtime check ref
-    /// instead.
+    /// `release` returns a reference into this queue without a runtime check. The reference
+    /// is valid until the pool is used again: the next `take_or_allocate` can hand the
+    /// buffer out and the next `release` can free it.
     idle: UnsafeCell<IdlePixmaps>,
 }
 
@@ -672,6 +672,8 @@ impl PixmapPool {
         Pixmap::from_vec(buffer, size)
     }
 
+    /// Gives a pixmap back for reuse. The returned reference is valid until the pool is
+    /// used again.
     pub(crate) fn release<'a>(&'a self, pixmap: Pixmap) -> &'a Pixmap {
         self.release_pooled(PooledPixmap::new(pixmap))
     }
@@ -843,10 +845,17 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
 
     /// Limits the memory of the LRU cache. The least recently used pixmaps are dropped
     /// when the pixmaps in the cache take more than `max_bytes`, whatever the capacity is.
-    /// A pixmap larger than the limit is not cached at all.
+    /// A pixmap larger than the limit is not cached at all. Pixmaps that are in the cache
+    /// already and do not fit into the new limit are freed.
     pub fn with_lru_max_bytes(mut self, max_bytes: usize) -> Self {
         if let Some(cache) = self.lru_cache.as_mut() {
             cache.max_bytes = max_bytes;
+            while cache.bytes > max_bytes {
+                let Some((_, evicted)) = cache.lru.pop_lru() else {
+                    break;
+                };
+                cache.bytes -= evicted.capacity;
+            }
         }
         self
     }
@@ -873,6 +882,11 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
         Some(Hasher::finish(&hasher))
     }
 
+    /// Draws `node` with `f` or returns the pixmap it was drawn to before.
+    ///
+    /// The pixmap belongs to the cache, or to `pixmap_pool` when there is no LRU cache or
+    /// the pixmap is over its budget. Draw from it before `pixmap_pool` is used again, see
+    /// [`PixmapPool::release`].
     pub(crate) fn with_subpixmap_cache<'a, F: FnOnce(Pixmap, &mut Self) -> Option<Pixmap>>(
         &'a mut self,
         node: &impl Hash,
@@ -1043,6 +1057,29 @@ mod tests {
         assert_eq!(rendered, 20);
         cached(&mut cache, &pool, 0, (512, 512), &mut rendered);
         assert_eq!(rendered, 21);
+    }
+
+    #[test]
+    fn a_lower_lru_budget_frees_the_pixmaps_over_it() {
+        let pool = PixmapPool::new();
+        let mut cache = SvgrCache::new(100);
+        let mut rendered = 0;
+
+        // 1 MB each
+        for node in 0..8 {
+            cached(&mut cache, &pool, node, (512, 512), &mut rendered);
+        }
+        assert!(cache.lru_cache_bytes() >= 8 * MB);
+
+        let mut cache = cache.with_lru_max_bytes(3 * MB);
+        assert!(cache.lru_cache_bytes() <= 3 * MB);
+        assert!(cache.lru_cache_bytes() >= 2 * MB);
+
+        // The most recently used ones stay.
+        cached(&mut cache, &pool, 7, (512, 512), &mut rendered);
+        assert_eq!(rendered, 8);
+        cached(&mut cache, &pool, 0, (512, 512), &mut rendered);
+        assert_eq!(rendered, 9);
     }
 
     #[test]
