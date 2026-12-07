@@ -320,41 +320,122 @@ pub(crate) struct CachedLayer {
 /// position may change.
 #[derive(Debug)]
 pub(crate) struct ImageResampleCache {
-    entries: LruCache<u64, Pixmap>,
+    entries: LruCache<u64, (ImageSource, Pixmap)>,
     /// Keys drawn recently. An image is only resampled into the cache when it shows up
     /// again, so images drawn once (every video frame) never pay for caching.
     seen: VecDeque<u64>,
+    /// Images averaged down by a power of two, the source of images drawn below half
+    /// size. Unlike `entries` they do not depend on the size and position the image is
+    /// drawn at, so an image that changes its size every frame is not reduced every frame.
+    reduced: LruCache<u64, (ImageSource, ReducedImage)>,
+    reduced_bytes: usize,
+    /// Keys of images reduced recently. Like `seen`: a reduced image is kept when it is
+    /// needed again. It holds more keys than a frame has images, or none would be kept.
+    reduced_seen: LruCache<u64, ()>,
 }
+
+/// The image an entry was made from. A key holds the address of its image, and a new
+/// image can get the address and the id of a freed one. The weak reference keeps the
+/// allocation, so while the entry lives no other image has its address.
+type ImageSource = std::sync::Weak<usvgr::PreloadedImageData>;
+
+fn is_source(source: &ImageSource, img: &std::sync::Arc<usvgr::PreloadedImageData>) -> bool {
+    std::ptr::eq(source.as_ptr(), std::sync::Arc::as_ptr(img))
+}
+
+/// A reduced image and the number of times it was halved.
+pub(crate) type ReducedImage = std::sync::Arc<(Pixmap, u32)>;
 
 impl Default for ImageResampleCache {
     fn default() -> Self {
         Self {
             entries: LruCache::new(std::num::NonZeroUsize::new(8).unwrap()),
             seen: VecDeque::with_capacity(16),
+            reduced: LruCache::unbounded(),
+            reduced_bytes: 0,
+            reduced_seen: LruCache::new(std::num::NonZeroUsize::new(4096).unwrap()),
         }
     }
 }
 
 impl ImageResampleCache {
-    pub(crate) fn get(&mut self, key: u64) -> Option<&Pixmap> {
-        self.entries.get(&key)
+    /// The resampled copy of `img` for `key`.
+    pub(crate) fn get(
+        &mut self,
+        key: u64,
+        img: &std::sync::Arc<usvgr::PreloadedImageData>,
+    ) -> Option<&Pixmap> {
+        let (source, pixmap) = self.entries.get(&key)?;
+        is_source(source, img).then_some(pixmap)
     }
 
     /// Returns true when `key` was seen recently, remembers it otherwise.
     pub(crate) fn seen_before(&mut self, key: u64) -> bool {
-        if self.seen.contains(&key) {
+        Self::remember(&mut self.seen, key)
+    }
+
+    fn remember(seen: &mut VecDeque<u64>, key: u64) -> bool {
+        if seen.contains(&key) {
             return true;
         }
-        if self.seen.len() == self.seen.capacity() {
-            self.seen.pop_front();
+        if seen.len() == seen.capacity() {
+            seen.pop_front();
         }
-        self.seen.push_back(key);
+        seen.push_back(key);
         false
     }
 
-    pub(crate) fn insert(&mut self, key: u64, pixmap: Pixmap) -> &Pixmap {
-        self.entries.put(key, pixmap);
-        self.entries.peek(&key).unwrap()
+    pub(crate) fn insert(
+        &mut self,
+        key: u64,
+        img: &std::sync::Arc<usvgr::PreloadedImageData>,
+        pixmap: Pixmap,
+    ) -> &Pixmap {
+        self.entries
+            .put(key, (std::sync::Arc::downgrade(img), pixmap));
+        &self.entries.peek(&key).unwrap().1
+    }
+
+    /// Reduced images kept per cache. A reduced image is at most a quarter of its source.
+    pub(crate) const MAX_REDUCED_BYTES: usize = 32 * 1024 * 1024;
+
+    /// The reduced copy of `img` for `key`.
+    pub(crate) fn reduced(
+        &mut self,
+        key: u64,
+        img: &std::sync::Arc<usvgr::PreloadedImageData>,
+    ) -> Option<ReducedImage> {
+        let (source, reduced) = self.reduced.get(&key)?;
+        is_source(source, img).then(|| reduced.clone())
+    }
+
+    /// Returns true when the image of `key` was reduced recently, remembers it otherwise.
+    pub(crate) fn reduced_before(&mut self, key: u64) -> bool {
+        self.reduced_seen.put(key, ()).is_some()
+    }
+
+    pub(crate) fn insert_reduced(
+        &mut self,
+        key: u64,
+        img: &std::sync::Arc<usvgr::PreloadedImageData>,
+        image: ReducedImage,
+    ) {
+        let size = image.0.data().len();
+        if size > Self::MAX_REDUCED_BYTES {
+            return;
+        }
+
+        self.reduced_bytes += size;
+        let entry = (std::sync::Arc::downgrade(img), image);
+        if let Some((_, replaced)) = self.reduced.put(key, entry) {
+            self.reduced_bytes -= replaced.0.data().len();
+        }
+        while self.reduced_bytes > Self::MAX_REDUCED_BYTES {
+            let Some((_, (_, evicted))) = self.reduced.pop_lru() else {
+                break;
+            };
+            self.reduced_bytes -= evicted.0.data().len();
+        }
     }
 }
 
