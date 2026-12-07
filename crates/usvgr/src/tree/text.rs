@@ -704,6 +704,7 @@ pub struct Text {
     pub(crate) flattened: Box<Group>,
     /// Pre-computed static hash for cache optimization.
     /// Propagated to the flattened Group after text-to-paths conversion.
+    #[cfg_attr(not(feature = "text"), allow(dead_code))]
     pub(crate) static_hash: Option<u64>,
     #[cfg(feature = "text")]
     pub(crate) layouted: Vec<Span>,

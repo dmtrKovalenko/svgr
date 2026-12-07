@@ -15,7 +15,7 @@ workspace = "../.."
 
 [[bin]]
 name = "usvgr"
-required-features = ["svgz", "text", "system-fonts", "memmap-fonts", "writer"]
+required-features = ["svgz", "text", "system-fonts", "memmap-fonts", "writer", "cli"]
 
 [dependencies]
 base64 = { version = "0.22", optional = true } # for embedded images
@@ -26,7 +26,6 @@ tiny-skia-path = "0.12.0"
 xmlwriter = { version = "0.1", optional = true }
 
 # parser
-data-url = "0.3" # for href parsing
 flate2 = { version = "1.1", default-features = false, features = [
 	"rust_backend",
 ], optional = true } # SVGZ decoding
@@ -51,7 +50,7 @@ self-rust-tokenize = { version = "0.3.4", optional = true }
 quote = { version = "1.0.35", optional = true }
 lru = "0.18.5"
 ahash = "0.8.11"
-pico-args = { version = "0.5", features = ["eq-separator"] }
+pico-args = { version = "0.5", features = ["eq-separator"], optional = true } # the `usvgr` binary
 smallvec = "1.15.1"
 
 [dev-dependencies]
@@ -70,5 +69,7 @@ system-fonts = ["fontdb/fs", "fontdb/fontconfig"]
 memmap-fonts = ["fontdb/memmap"]
 # Enables support for inlining svgtrees in proc macro
 proc-macro = ["quote", "self-rust-tokenize"]
+# Enables the dependencies of the `usvgr` binary.
+cli = ["pico-args"]
 # Enables converting trees back to SVG.
 writer = ["xmlwriter", "base64"]

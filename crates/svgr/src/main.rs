@@ -29,6 +29,7 @@ where
 }
 
 fn process() -> Result<(), String> {
+    #[cfg_attr(not(feature = "text"), allow(unused_mut))]
     let mut args = match parse_args() {
         Ok(args) => args,
         Err(e) => {
@@ -46,6 +47,7 @@ fn process() -> Result<(), String> {
         }
     }
 
+    #[cfg_attr(not(feature = "svgz"), allow(unused_mut))]
     let mut svg_data = timed(args.perf, "Reading", || -> Result<Vec<u8>, &str> {
         if let InputFrom::File(ref file) = args.in_svg {
             std::fs::read(file).map_err(|_| "failed to open the provided file")
@@ -455,6 +457,8 @@ impl FitTo {
     }
 }
 
+// The font options are parsed but not read without `text`.
+#[cfg_attr(not(feature = "text"), allow(dead_code))]
 struct Args {
     in_svg: InputFrom,
     out_png: Option<OutputTo>,
