@@ -128,11 +128,6 @@ impl<'a> Stream<'a> {
         Ok(self.curr_byte_unchecked())
     }
 
-    #[inline]
-    pub fn chars(&self) -> std::str::Chars<'a> {
-        self.text[self.pos..].chars()
-    }
-
     /// Returns a byte from a current stream position.
     ///
     /// # Panics
