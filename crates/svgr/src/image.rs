@@ -590,7 +590,7 @@ mod tests {
             .map(|i| flat_image(&format!("grid-{i}"), 8, 255))
             .collect();
         let mut images = crate::cache::ImageResampleCache::default();
-        let mut frame = |images: &mut crate::cache::ImageResampleCache| -> Vec<_> {
+        let frame = |images: &mut crate::cache::ImageResampleCache| -> Vec<_> {
             imgs.iter()
                 .map(|img| {
                     let raster = tiny_skia::PixmapRef::from_bytes(&img.data, 8, 8).unwrap();
