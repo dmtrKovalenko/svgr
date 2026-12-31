@@ -18,6 +18,7 @@ mod displacement_map;
 mod iir_blur;
 mod lighting;
 mod morphology;
+mod shadow;
 mod turbulence;
 
 // TODO: apply single primitive filters in-place
@@ -366,6 +367,9 @@ pub fn apply(
     cache: &mut crate::cache::SvgrCache,
     pixmap_pool: &crate::cache::PixmapPool,
 ) {
+    if shadow::apply(filter, ts, source).is_some() {
+        return;
+    }
     let result = apply_inner(filter, ts, source, cache, pixmap_pool);
     let result = result.and_then(|image| apply_to_canvas(image, source));
 
@@ -652,22 +656,9 @@ fn apply_drop_shadow(
         }
     }
 
-    // flood
-    let color = tiny_skia::Color::from_rgba8(
-        fe.color().red,
-        fe.color().green,
-        fe.color().blue,
-        fe.opacity().to_u8(),
-    );
-    for p in shadow_pixmap.pixels_mut() {
-        let mut color = color;
-        color.apply_opacity(p.alpha() as f32 / 255.0);
-        *p = color.premultiply().to_color_u8();
-    }
-
-    match cs {
-        usvgr::filter::ColorInterpolation::SRGB => shadow_pixmap.into_srgb(),
-        usvgr::filter::ColorInterpolation::LinearRGB => shadow_pixmap.into_linear_rgb(),
+    let colors = shadow::drop_colors(fe, cs);
+    for p in shadow_pixmap.data_mut().as_rgba_mut() {
+        *p = colors[p.a as usize];
     }
 
     pixmap.fast_draw_pixmap(

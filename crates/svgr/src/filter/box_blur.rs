@@ -39,6 +39,28 @@ pub fn apply(sigma_x: f64, sigma_y: f64, src: ImageRefMut, only_alpha: bool) {
     }
 }
 
+/// A standalone shadow only needs the alpha plane, including at output.
+pub(super) fn blurred_alpha(
+    src: &tiny_skia::Pixmap,
+    sigma_x: f64,
+    sigma_y: f64,
+) -> Option<Vec<u8>> {
+    let horz = create_box_gauss(sigma_x as f32);
+    let vert = create_box_gauss(sigma_y as f32);
+    if horz.iter().chain(&vert).any(|&n| n > 127) {
+        return None;
+    }
+    let mut alpha: Vec<_> = src.pixels().iter().map(|p| p.alpha()).collect();
+    blur::<1>(
+        src.width() as usize,
+        src.height() as usize,
+        &mut alpha,
+        &horz,
+        &vert,
+    );
+    Some(alpha)
+}
+
 fn blur_large(mut src: ImageRefMut, boxes_horz: &[i32; STEPS], boxes_vert: &[i32; STEPS]) {
     let mut backbuf = src.data.to_vec();
     let mut backbuf = ImageRefMut::new(src.width, src.height, &mut backbuf);
