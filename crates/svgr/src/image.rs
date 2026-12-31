@@ -277,7 +277,92 @@ impl Raster<'_> {
         let mask = self
             .clip
             .and_then(|r| pixmap.create_rect_mask(transform, r));
+        if self
+            .draw_transformed(pixmap, transform, mask.as_ref())
+            .is_some()
+        {
+            return;
+        }
         pixmap.fill_rect(self.rect, &paint, transform, mask.as_ref());
+    }
+
+    /// Samples rotated, skewed and flipped images without the pipeline of tiny-skia,
+    /// which still decides how much of every pixel is covered.
+    fn draw_transformed(
+        &self,
+        pixmap: &mut tiny_skia::PixmapMut,
+        transform: tiny_skia::Transform,
+        mask: Option<&tiny_skia::Mask>,
+    ) -> Option<()> {
+        let (width, height) = (pixmap.width() as f32, pixmap.height() as f32);
+        // tiny-skia tiles larger canvases, and has other code for plain rectangles.
+        if self.quality != tiny_skia::FilterQuality::Bicubic
+            || transform.is_identity()
+            || width.max(height) >= 8192.0
+            // It wraps the index of a pixel at 32 bits.
+            || u64::from(self.source.width()) * u64::from(self.source.height()) > 1 << 32
+        {
+            return None;
+        }
+        let inverse = transform.pre_concat(self.source_ts).invert()?;
+        if inverse.is_identity() || inverse.is_translate() {
+            return None;
+        }
+        // Coordinates that fit f32 with bits to spare for the fraction.
+        const LIMIT: f32 = (1 << 20) as f32;
+        let reach = |x: f32, y: f32, t: f32| x.abs() * width + y.abs() * height + t.abs();
+        if !(reach(inverse.sx, inverse.kx, inverse.tx) < LIMIT
+            && reach(inverse.ky, inverse.sy, inverse.ty) < LIMIT)
+        {
+            return None;
+        }
+
+        let path = tiny_skia::PathBuilder::from_rect(self.rect).transform(transform)?;
+        let bounds = path.bounds();
+        let visible = tiny_skia::Rect::from_xywh(0.0, 0.0, width, height)?.intersect(&bounds)?;
+        // Moving a path that is clipped to the canvas changes how its edges round. One that
+        // is inside moves towards zero, which is exact.
+        let inside = bounds.left() >= 1.0
+            && bounds.top() >= 1.0
+            && bounds.right() <= width - 1.0
+            && bounds.bottom() <= height - 1.0;
+        let bounds = if inside {
+            tiny_skia::IntRect::from_ltrb(
+                bounds.left().floor() as i32 - 1,
+                bounds.top().floor() as i32 - 1,
+                bounds.right().ceil() as i32 + 1,
+                bounds.bottom().ceil() as i32 + 1,
+            )?
+        } else {
+            tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height())?
+        };
+        // Looking for the pixels of a thin diagonal or a barely visible image costs more
+        // than drawing them.
+        let determinant = transform.sx * transform.sy - transform.kx * transform.ky;
+        let area = (self.rect.width() * self.rect.height() * determinant.abs())
+            .min(visible.width() * visible.height());
+        if area < bounds.width() as f32 * bounds.height() as f32 / 16.0 {
+            return None;
+        }
+
+        let origin =
+            tiny_skia::Transform::from_translate(-(bounds.left() as f32), -(bounds.top() as f32));
+        let mut coverage = tiny_skia::Mask::new(bounds.width(), bounds.height())?;
+        coverage.fill_path(
+            &path.transform(origin)?,
+            tiny_skia::FillRule::Winding,
+            true,
+            tiny_skia::Transform::identity(),
+        );
+        cubic::draw_covered(
+            pixmap,
+            self.source,
+            bounds,
+            inverse,
+            coverage.data(),
+            mask.map(|mask| mask.data()),
+        );
+        Some(())
     }
 
     /// Fast sampling on fully covered pixels. Let the path rasterizer handle
@@ -675,6 +760,107 @@ mod tests {
             for (j, (a, b)) in actual.pixels().iter().zip(expected.pixels()).enumerate() {
                 assert_eq!(a, b, "pixel {},{} in {rect:?} / {ts:?}", j % 97, j / 97);
             }
+        }
+    }
+
+    #[test]
+    fn rotated_images_match_tiny_skia() {
+        use tiny_skia::{FilterQuality, Paint, Pattern, Pixmap, Rect, SpreadMode, Transform};
+
+        let mut seed = 71_u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut compared = 0;
+        for i in 0..400 {
+            let (w, h) = (1 + random() % 90, 1 + random() % 70);
+            let mut src = Pixmap::new(w, h).unwrap();
+            let mut dst = Pixmap::new(211, 157).unwrap();
+            for (image, opaque) in [(&mut src, i % 3 == 0), (&mut dst, false)] {
+                for pixel in image.data_mut().chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&random().to_ne_bytes());
+                    pixel[3] |= if opaque { 255 } else { 0 };
+                    for c in 0..3 {
+                        pixel[c] = pixel[c].min(pixel[3]);
+                    }
+                }
+            }
+            let mut number =
+                |from: f32, to: f32| from + (to - from) * (random() % 4096) as f32 / 4096.0;
+            let rect = Rect::from_xywh(
+                number(-30.0, 30.0),
+                number(-30.0, 30.0),
+                number(20.0, 150.0),
+                number(20.0, 150.0),
+            )
+            .unwrap();
+            let angle = [90.0, 180.0, 270.0, 45.0].get(i % 9).copied();
+            let ts =
+                Transform::from_rotate_at(angle.unwrap_or_else(|| number(0.0, 360.0)), 60.0, 60.0)
+                    .pre_scale(if i % 5 == 0 { -1.0 } else { 1.0 }, number(0.3, 2.0))
+                    .post_translate(number(-40.0, 90.0), number(-40.0, 90.0));
+            let source_ts =
+                Transform::from_scale(rect.width() / w as f32, rect.height() / h as f32)
+                    .post_translate(rect.left(), rect.top());
+            let clip = Rect::from_xywh(5.3, -8.1, 47.7, 60.2).filter(|_| i % 4 == 0);
+            let quality = FilterQuality::Bicubic;
+            let paint = Paint {
+                shader: Pattern::new(src.as_ref(), SpreadMode::Pad, quality, 1.0, source_ts),
+                ..Default::default()
+            };
+            let mask = clip.and_then(|clip| dst.as_mut().create_rect_mask(ts, clip));
+            let mut expected = dst.clone();
+            expected.fill_rect(rect, &paint, ts, mask.as_ref());
+            let raster = Raster {
+                rect,
+                quality,
+                source_ts,
+                source: src.as_ref(),
+                clip,
+            };
+            let mut actual = dst.clone();
+            let drawn = raster.draw_transformed(&mut actual.as_mut(), ts, mask.as_ref());
+            if drawn.is_none() {
+                // Little of it is on the canvas.
+                assert!(actual == dst);
+                continue;
+            }
+            compared += 1;
+            for (j, (a, b)) in actual.pixels().iter().zip(expected.pixels()).enumerate() {
+                assert_eq!(
+                    a,
+                    b,
+                    "{i}: pixel {},{} in {rect:?} / {ts:?}",
+                    j % 211,
+                    j / 211
+                );
+            }
+        }
+        assert!(compared > 250);
+    }
+
+    #[test]
+    fn a_rotated_image_is_drawn_to_a_larger_buffer() {
+        use tiny_skia::{PixmapMut, Transform};
+
+        let source = tiny_skia::Pixmap::new(1, 1).unwrap();
+        let raster = Raster {
+            rect: tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap(),
+            quality: tiny_skia::FilterQuality::Bicubic,
+            source_ts: Transform::identity(),
+            source: source.as_ref(),
+            clip: None,
+        };
+        let mut buffer = [0; 5];
+        let mut canvas = PixmapMut::from_bytes(&mut buffer, 1, 1).unwrap();
+        // Outside of the canvas, and over it.
+        for (tx, drawn) in [(3.0, false), (1.0, true)] {
+            let transform = Transform::from_row(-1.0, 0.0, 0.0, 1.0, tx, 0.0);
+            let result = raster.draw_transformed(&mut canvas, transform, None);
+            assert_eq!(result.is_some(), drawn);
         }
     }
 

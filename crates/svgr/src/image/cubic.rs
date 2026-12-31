@@ -151,7 +151,7 @@ fn horizontal(src: &[Pixel], taps: &[Taps], dst: &mut [Color]) -> bool {
 // backdrop thus contributes at most 0.0007 byte units. The filtered
 // color contributes at most 1.44 * 32u * 255 < 0.00071 more.
 // Near a half-integer, fall back to tiny-skia's exact order of operations.
-#[inline]
+#[inline(always)]
 fn blend(color: Color, dst: Pixel) -> (Pixel, bool) {
     let inv = 1.0 - color[3].clamp(0.0, 1.0);
     let mut close = false;
@@ -167,8 +167,15 @@ fn blend(color: Color, dst: Pixel) -> (Pixel, bool) {
     (pixel, close)
 }
 
-#[cold]
+// A call takes the registers of the loops around it, even when it is rare.
+#[inline(always)]
 fn exact(x: &Taps, y: &Taps, rows: &[&[Pixel]; 4], dst: Pixel) -> Pixel {
+    blend(sum(x, y, rows), dst).0
+}
+
+/// All 16 samples in the order of tiny-skia.
+#[inline(always)]
+fn sum(x: &Taps, y: &Taps, rows: &[&[Pixel]; 4]) -> Color {
     let mut color = [0.0; 4];
     for (row, wy) in rows.iter().zip(y.weight) {
         for (&col, wx) in x.indices().iter().zip(x.weight) {
@@ -179,7 +186,102 @@ fn exact(x: &Taps, y: &Taps, rows: &[&[Pixel]; 4], dst: Pixel) -> Pixel {
             }
         }
     }
-    blend(color, dst).0
+    color
+}
+
+/// Draws the image under any invertible transform. `coverage` has a value for every
+/// pixel of `bounds`, and `clip` one for every pixel of the canvas.
+pub(super) fn draw_covered(
+    dst: &mut PixmapMut,
+    src: PixmapRef,
+    bounds: IntRect,
+    inverse: Transform,
+    coverage: &[u8],
+    clip: Option<&[u8]>,
+) {
+    let src_width = src.width() as usize;
+    let (dst_width, width) = (dst.width() as usize, bounds.width() as usize);
+    // The buffers of a pixmap can be longer than its pixels.
+    let src_len = src_width * src.height() as usize * 4;
+    let dst_len = dst_width * dst.height() as usize * 4;
+    let src_data: &[Pixel] = bytemuck::cast_slice(&src.data()[..src_len]);
+    let dst_data: &mut [Pixel] = bytemuck::cast_slice_mut(&mut dst.data_mut()[..dst_len]);
+    for (y, coverage) in (bounds.top()..).zip(coverage.chunks_exact(width)) {
+        let Some(covered) = covered_range(coverage) else {
+            continue;
+        };
+        let start = y as usize * dst_width + bounds.left() as usize;
+        let dst_row = &mut dst_data[start..start + width];
+        let clip = clip.map(|clip| &clip[start..start + width]);
+        let center = y as f32 + 0.5;
+        let (row_x, row_y) = (
+            center * inverse.kx + inverse.tx,
+            center * inverse.sy + inverse.ty,
+        );
+        for i in covered {
+            let (alpha, clip) = (coverage[i], clip.map_or(255, |clip| clip[i]));
+            if alpha == 0 || clip == 0 {
+                continue;
+            }
+            let center = (bounds.left() + i as i32) as f32 + 0.5;
+            let x = Taps::new(center * inverse.sx + row_x, src.width());
+            let y = Taps::new(center * inverse.ky + row_y, src.height());
+            let rows = y
+                .indices()
+                .map(|sy| &src_data[sy as usize * src_width..(sy as usize + 1) * src_width]);
+            let dst = &mut dst_row[i];
+            if alpha != 255 || clip != 255 {
+                // The order in which tiny-skia applies a mask and antialiasing.
+                let clip = f32::from(clip) / 255.0;
+                let alpha = f32::from(alpha) * UNIT;
+                let color = sum(&x, &y, &rows).map(|v| v.clamp(0.0, 1.0) * clip * alpha);
+                *dst = blend(color, *dst).0;
+                continue;
+            }
+            let (pixel, close) = blend(sum_rows(&x, &y, &rows), *dst);
+            *dst = if close {
+                exact(&x, &y, &rows, *dst)
+            } else {
+                pixel
+            };
+        }
+    }
+}
+
+/// The first and the last covered pixel of a row. Skips the rest in blocks.
+fn covered_range(coverage: &[u8]) -> Option<std::ops::Range<usize>> {
+    const BLOCK: usize = 64;
+    let any = |block: &[u8]| block.iter().fold(0, |all, c| all | c) != 0;
+    let first = coverage.chunks(BLOCK).position(any)? * BLOCK;
+    let last = coverage.chunks(BLOCK).rposition(any)? * BLOCK;
+    let start = first + coverage[first..].iter().position(|c| *c != 0)?;
+    let end = last + coverage[last..].iter().take(BLOCK).rposition(|c| *c != 0)? + 1;
+    Some(start..end)
+}
+
+/// Filters each row before combining them. See blend() for the rounding errors.
+#[inline(always)]
+fn sum_rows(x: &Taps, y: &Taps, rows: &[&[Pixel]; 4]) -> Color {
+    let first = x.first as usize;
+    let mut color = [0.0; 4];
+    let contiguous = x.offsets == [0, 1, 2, 3];
+    for (row, wy) in rows.iter().zip(y.weight) {
+        let pixels: [Pixel; 4] = if contiguous {
+            row[first..first + 4].try_into().unwrap()
+        } else {
+            x.offsets.map(|v| row[first + usize::from(v)])
+        };
+        let mut filtered = [0.0; 4];
+        for (pixel, wx) in pixels.iter().zip(x.weight) {
+            for ch in 0..4 {
+                filtered[ch] += f32::from(pixel[ch]) * wx;
+            }
+        }
+        for ch in 0..4 {
+            color[ch] += filtered[ch] * wy;
+        }
+    }
+    color.map(|v| v * UNIT)
 }
 
 #[cfg(test)]
