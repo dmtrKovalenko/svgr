@@ -596,6 +596,35 @@ pub(crate) fn convert_element(node: SvgNode, state: &State, cache: &mut Cache, p
         return;
     }
 
+    // Simple shapes need no temporary Group, children Vec, bounding box
+    // pass or move back into the parent. These are the local properties
+    // tested by convert_group. Path style still inherits through SvgNode.
+    if matches!(
+        tag_name,
+        EId::Path
+            | EId::Polygon
+            | EId::Polyline
+            | EId::Rect
+            | EId::Circle
+            | EId::Ellipse
+            | EId::Line
+    ) && !node.attributes().iter().any(|a| {
+        matches!(
+            a.name,
+            AId::Opacity
+                | AId::Transform
+                | AId::TransformOrigin
+                | AId::MixBlendMode
+                | AId::Isolation
+                | AId::ClipPath
+                | AId::Mask
+                | AId::Filter
+        )
+    }) {
+        convert_element_impl(tag_name, node, state, cache, parent);
+        return;
+    }
+
     if let Some(g) = convert_group(node, state, false, cache, parent, &|cache, g| {
         convert_element_impl(tag_name, node, state, cache, g);
     }) {

@@ -62,15 +62,14 @@ pub(crate) fn resolve_fill(
     }
 
     let mut sub_opacity = Opacity::ONE;
-    let (paint, context_element) =
-        if let Some(n) = node.ancestors().find(|n| n.has_attribute(AId::Fill)) {
-            // The paint value is taken from the ancestor that defines it,
-            // but it must be resolved (e.g. `currentColor`) relative to the
-            // current element.
-            convert_paint(node, n, AId::Fill, has_bbox, state, &mut sub_opacity, cache)?
-        } else {
-            (Paint::Color(Color::black()), None)
-        };
+    let (paint, context_element) = if let Some(n) = node.find_attribute_impl(AId::Fill) {
+        // The paint value is taken from the ancestor that defines it,
+        // but it must be resolved (e.g. `currentColor`) relative to the
+        // current element.
+        convert_paint(node, n, AId::Fill, has_bbox, state, &mut sub_opacity, cache)?
+    } else {
+        (Paint::Color(Color::black()), None)
+    };
 
     let fill_opacity = node
         .find_attribute::<Opacity>(AId::FillOpacity)
@@ -95,24 +94,18 @@ pub(crate) fn resolve_stroke(
         return None;
     }
 
+    let owner = node.find_attribute_impl(AId::Stroke)?;
     let mut sub_opacity = Opacity::ONE;
-    let (paint, context_element) =
-        if let Some(n) = node.ancestors().find(|n| n.has_attribute(AId::Stroke)) {
-            // The paint value is taken from the ancestor that defines it,
-            // but it must be resolved (e.g. `currentColor`) relative to the
-            // current element.
-            convert_paint(
-                node,
-                n,
-                AId::Stroke,
-                has_bbox,
-                state,
-                &mut sub_opacity,
-                cache,
-            )?
-        } else {
-            return None;
-        };
+    // Resolve inherited paints such as currentColor relative to this element.
+    let (paint, context_element) = convert_paint(
+        node,
+        owner,
+        AId::Stroke,
+        has_bbox,
+        state,
+        &mut sub_opacity,
+        cache,
+    )?;
 
     let width = node.resolve_valid_length(AId::StrokeWidth, state, 1.0)?;
 

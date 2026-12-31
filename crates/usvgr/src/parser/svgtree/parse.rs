@@ -48,7 +48,16 @@ impl<'input> Document<'input> {
         static_hash: Option<u64>,
     ) -> NodeId {
         let new_child_id = NodeId::from(self.nodes.len());
+        // Names are final at append time, including declarations from CSS.
+        // Later recursion fixes only replace attribute values.
+        let mut inherited_bits = self.nodes[parent_id.get_usize()].inherited_bits;
+        if let NodeKind::Element { attributes, .. } = &kind {
+            for attr in &self.attrs[attributes.to_urange()] {
+                inherited_bits |= super::attr_bit(attr.name);
+            }
+        }
         self.nodes.push(NodeData {
+            inherited_bits,
             parent: Some(parent_id),
             next_sibling: None,
             children: None,
@@ -107,6 +116,7 @@ fn parse<'input>(
         next_sibling: None,
         children: None,
         kind: NodeKind::Root,
+        inherited_bits: 0,
         static_hash: None,
     });
 
@@ -887,6 +897,7 @@ impl<'a> TryFrom<&'a NestedSvgDocument<'a>> for Document<'a> {
             next_sibling: None,
             children: None,
             kind: NodeKind::Root,
+            inherited_bits: 0,
             static_hash: None,
         });
 
@@ -955,6 +966,16 @@ fn flatten_nested_svg_tree<'a>(
     parent_id: NodeId,
     nodes: &'a [Option<super::NestedNodeData<'a>>],
 ) {
+    // Large flat illustrations otherwise repeatedly reallocate both
+    // arrays. Reserve for siblings together.
+    if nodes.len() >= 32 {
+        let (count, attrs) = nodes
+            .iter()
+            .flatten()
+            .fold((0, 0), |(n, attrs), node| (n + 1, attrs + node.attrs.len()));
+        doc.nodes.reserve(count);
+        doc.attrs.reserve(attrs);
+    }
     for node in nodes.iter().flatten() {
         match &node.kind {
             NestedNodeKind::Element { tag_name, .. } => {
