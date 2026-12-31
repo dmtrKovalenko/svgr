@@ -57,6 +57,11 @@ pub fn apply(
         usvgr::MaskType::Alpha => tiny_skia::MaskType::Alpha,
     };
 
+    if mask.mask().is_none() && mask_type == tiny_skia::MaskType::Alpha {
+        crate::blit::mask_with_alpha(pixmap, mask_pixmap.as_ref(), false);
+        return;
+    }
+
     // Finish reading the layer before a nested mask reuses the cache or pool.
     let coverage = tiny_skia::Mask::from_pixmap(mask_pixmap.as_ref(), mask_type);
     if let Some(mask) = mask.mask() {

@@ -683,6 +683,31 @@ fn translate<const VECTORIZE: bool>(
     }
 }
 
+/// Keeps of every pixel of `dst` what the alpha of `mask` covers, or what it does not
+/// cover when `inverted`. The pixmaps have the same size.
+///
+/// The values of `Mask::from_pixmap` (and `invert`) with `apply_mask`, without the mask in
+/// between and tiny-skia's pipeline: one pass over the pixels instead of three.
+pub(crate) fn mask_with_alpha(dst: &mut tiny_skia::Pixmap, mask: PixmapRef, inverted: bool) {
+    if dst.width() != mask.width() || dst.height() != mask.height() {
+        log::warn!("Pixmap and Mask are expected to have the same size");
+        return;
+    }
+
+    let flip = if inverted { 255 } else { 0 };
+    for (d, m) in dst
+        .data_mut()
+        .chunks_exact_mut(4)
+        .zip(mask.data().chunks_exact(4))
+    {
+        let coverage = (m[3] ^ flip) as u16;
+        for channel in d {
+            // the division by 255 of tiny-skia's integer pipeline
+            *channel = ((*channel as u16 * coverage + 255) >> 8) as u8;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +1034,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mask_with_alpha_matches_tiny_skia_exactly() {
+        let mut seed = 0x0BAD_CAFE;
+        for inverted in [false, true] {
+            // Wider than the batch of tiny-skia's pipeline and not a multiple of it.
+            let dst = random_premultiplied(53, 19, &mut seed);
+            let clip = random_premultiplied(53, 19, &mut seed);
+
+            let mut expected = dst.clone();
+            let mut mask = Mask::from_pixmap(clip.as_ref(), tiny_skia::MaskType::Alpha);
+            if inverted {
+                mask.invert();
+            }
+            expected.apply_mask(&mask);
+
+            let mut actual = dst.clone();
+            mask_with_alpha(&mut actual, clip.as_ref(), inverted);
+            assert!(expected.data() == actual.data(), "inverted {inverted}");
         }
     }
 }
