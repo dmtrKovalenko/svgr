@@ -863,9 +863,9 @@ impl std::hash::Hash for Paint {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
             Paint::Color(color) => color.hash(state),
-            Paint::LinearGradient(gradient) => gradient.id.hash(state),
-            Paint::RadialGradient(gradient) => gradient.id.hash(state),
-            Paint::Pattern(pattern) => pattern.id.hash(state),
+            Paint::LinearGradient(gradient) => gradient.hash(state),
+            Paint::RadialGradient(gradient) => gradient.hash(state),
+            Paint::Pattern(pattern) => pattern.hash(state),
         }
     }
 }
