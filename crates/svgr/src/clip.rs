@@ -77,6 +77,12 @@ pub fn apply(
         )
         .expect("failed to allocate pixmap for clip");
 
+    if clip.clip_path().is_none() {
+        // What is left of the black pixmap hides the content.
+        crate::blit::mask_with_alpha(pixmap, clip_pixmap.as_ref(), true);
+        return;
+    }
+
     // Finish reading the layer before a nested clip reuses the cache or pool.
     let mut mask = tiny_skia::Mask::from_pixmap(clip_pixmap.as_ref(), tiny_skia::MaskType::Alpha);
     mask.invert();

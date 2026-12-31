@@ -277,7 +277,90 @@ impl Raster<'_> {
         let mask = self
             .clip
             .and_then(|r| pixmap.create_rect_mask(transform, r));
+        if self
+            .draw_transformed(pixmap, transform, mask.as_ref())
+            .is_some()
+        {
+            return;
+        }
         pixmap.fill_rect(self.rect, &paint, transform, mask.as_ref());
+    }
+
+    /// Samples rotated, skewed and flipped images without the pipeline of tiny-skia,
+    /// which still decides how much of every pixel is covered.
+    fn draw_transformed(
+        &self,
+        pixmap: &mut tiny_skia::PixmapMut,
+        transform: tiny_skia::Transform,
+        mask: Option<&tiny_skia::Mask>,
+    ) -> Option<()> {
+        let (width, height) = (pixmap.width() as f32, pixmap.height() as f32);
+        // tiny-skia tiles larger canvases, and has other code for plain rectangles.
+        if self.quality != tiny_skia::FilterQuality::Bicubic
+            || transform.is_identity()
+            || width.max(height) >= 8192.0
+            // It wraps the index of a pixel at 32 bits.
+            || u64::from(self.source.width()) * u64::from(self.source.height()) > 1 << 32
+        {
+            return None;
+        }
+        let inverse = transform.pre_concat(self.source_ts).invert()?;
+        if inverse.is_identity() || inverse.is_translate() {
+            return None;
+        }
+        // Coordinates that fit f32 with bits to spare for the fraction.
+        const LIMIT: f32 = (1 << 20) as f32;
+        let reach = |x: f32, y: f32, t: f32| x.abs() * width + y.abs() * height + t.abs();
+        if !(reach(inverse.sx, inverse.kx, inverse.tx) < LIMIT
+            && reach(inverse.ky, inverse.sy, inverse.ty) < LIMIT)
+        {
+            return None;
+        }
+
+        let path = tiny_skia::PathBuilder::from_rect(self.rect).transform(transform)?;
+        let bounds = path.bounds();
+        // Moving a path that is clipped to the canvas changes how its edges round. One that
+        // is inside moves towards zero, which is exact.
+        let inside = bounds.left() >= 1.0
+            && bounds.top() >= 1.0
+            && bounds.right() <= width - 1.0
+            && bounds.bottom() <= height - 1.0;
+        let bounds = if inside {
+            tiny_skia::IntRect::from_ltrb(
+                bounds.left().floor() as i32 - 1,
+                bounds.top().floor() as i32 - 1,
+                bounds.right().ceil() as i32 + 1,
+                bounds.bottom().ceil() as i32 + 1,
+            )?
+        } else {
+            tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height())?
+        };
+        // Looking for the pixels of a thin diagonal or a barely visible image costs more
+        // than drawing them.
+        if visible_area(self.rect, transform, width, height)
+            < bounds.width() as f32 * bounds.height() as f32 / 16.0
+        {
+            return None;
+        }
+
+        let origin =
+            tiny_skia::Transform::from_translate(-(bounds.left() as f32), -(bounds.top() as f32));
+        let mut coverage = tiny_skia::Mask::new(bounds.width(), bounds.height())?;
+        coverage.fill_path(
+            &path.transform(origin)?,
+            tiny_skia::FillRule::Winding,
+            true,
+            tiny_skia::Transform::identity(),
+        );
+        cubic::draw_covered(
+            pixmap,
+            self.source,
+            bounds,
+            inverse,
+            coverage.data(),
+            mask.map(|mask| mask.data()),
+        );
+        Some(())
     }
 
     /// Fast sampling on fully covered pixels. Let the path rasterizer handle
@@ -608,6 +691,54 @@ thread_local! {
     static REDUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The area of the transformed `rect` that is on the canvas.
+fn visible_area(
+    rect: tiny_skia::Rect,
+    transform: tiny_skia::Transform,
+    width: f32,
+    height: f32,
+) -> f32 {
+    let mut points = [
+        tiny_skia::Point::from_xy(rect.left(), rect.top()),
+        tiny_skia::Point::from_xy(rect.right(), rect.top()),
+        tiny_skia::Point::from_xy(rect.right(), rect.bottom()),
+        tiny_skia::Point::from_xy(rect.left(), rect.bottom()),
+    ];
+    transform.map_points(&mut points);
+    // Cut the shape at each side of the canvas. Every cut adds at most one corner.
+    let mut shape: Vec<(f32, f32)> = points.iter().map(|p| (p.x, p.y)).collect();
+    let sides: [fn(f32, f32, f32, f32) -> f32; 4] = [
+        |x, _, _, _| x,
+        |_, y, _, _| y,
+        |x, _, width, _| width - x,
+        |_, y, _, height| height - y,
+    ];
+    for inside in sides {
+        let mut cut = Vec::with_capacity(8);
+        for (i, &b) in shape.iter().enumerate() {
+            let a = shape[(i + shape.len() - 1) % shape.len()];
+            let (da, db) = (
+                inside(a.0, a.1, width, height),
+                inside(b.0, b.1, width, height),
+            );
+            if (da < 0.0) != (db < 0.0) {
+                let t = da / (da - db);
+                cut.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+            if db >= 0.0 {
+                cut.push(b);
+            }
+        }
+        shape = cut;
+    }
+    let mut area = 0.0;
+    for (i, b) in shape.iter().enumerate() {
+        let a = shape[(i + shape.len() - 1) % shape.len()];
+        area += a.0 * b.1 - b.0 * a.1;
+    }
+    area.abs() / 2.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +806,132 @@ mod tests {
             for (j, (a, b)) in actual.pixels().iter().zip(expected.pixels()).enumerate() {
                 assert_eq!(a, b, "pixel {},{} in {rect:?} / {ts:?}", j % 97, j / 97);
             }
+        }
+    }
+
+    #[test]
+    fn rotated_images_match_tiny_skia() {
+        use tiny_skia::{FilterQuality, Paint, Pattern, Pixmap, Rect, SpreadMode, Transform};
+
+        let mut seed = 71_u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut compared = 0;
+        for i in 0..400 {
+            let (w, h) = (1 + random() % 90, 1 + random() % 70);
+            let mut src = Pixmap::new(w, h).unwrap();
+            let mut dst = Pixmap::new(211, 157).unwrap();
+            for (image, opaque) in [(&mut src, i % 3 == 0), (&mut dst, false)] {
+                for pixel in image.data_mut().chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&random().to_ne_bytes());
+                    pixel[3] |= if opaque { 255 } else { 0 };
+                    for c in 0..3 {
+                        pixel[c] = pixel[c].min(pixel[3]);
+                    }
+                }
+            }
+            let mut number =
+                |from: f32, to: f32| from + (to - from) * (random() % 4096) as f32 / 4096.0;
+            let rect = Rect::from_xywh(
+                number(-30.0, 30.0),
+                number(-30.0, 30.0),
+                number(20.0, 150.0),
+                number(20.0, 150.0),
+            )
+            .unwrap();
+            let angle = [90.0, 180.0, 270.0, 45.0].get(i % 9).copied();
+            let ts =
+                Transform::from_rotate_at(angle.unwrap_or_else(|| number(0.0, 360.0)), 60.0, 60.0)
+                    .pre_scale(if i % 5 == 0 { -1.0 } else { 1.0 }, number(0.3, 2.0))
+                    .post_translate(number(-40.0, 90.0), number(-40.0, 90.0));
+            let source_ts =
+                Transform::from_scale(rect.width() / w as f32, rect.height() / h as f32)
+                    .post_translate(rect.left(), rect.top());
+            let clip = Rect::from_xywh(5.3, -8.1, 47.7, 60.2).filter(|_| i % 4 == 0);
+            let quality = FilterQuality::Bicubic;
+            let paint = Paint {
+                shader: Pattern::new(src.as_ref(), SpreadMode::Pad, quality, 1.0, source_ts),
+                ..Default::default()
+            };
+            let mask = clip.and_then(|clip| dst.as_mut().create_rect_mask(ts, clip));
+            let mut expected = dst.clone();
+            expected.fill_rect(rect, &paint, ts, mask.as_ref());
+            let raster = Raster {
+                rect,
+                quality,
+                source_ts,
+                source: src.as_ref(),
+                clip,
+            };
+            let mut actual = dst.clone();
+            let drawn = raster.draw_transformed(&mut actual.as_mut(), ts, mask.as_ref());
+            if drawn.is_none() {
+                // Little of it is on the canvas.
+                assert!(actual == dst);
+                continue;
+            }
+            compared += 1;
+            for (j, (a, b)) in actual.pixels().iter().zip(expected.pixels()).enumerate() {
+                assert_eq!(
+                    a,
+                    b,
+                    "{i}: pixel {},{} in {rect:?} / {ts:?}",
+                    j % 211,
+                    j / 211
+                );
+            }
+        }
+        assert!(compared > 250);
+    }
+
+    #[test]
+    fn a_rotated_image_is_drawn_to_a_larger_buffer() {
+        use tiny_skia::{PixmapMut, Transform};
+
+        let source = tiny_skia::Pixmap::new(1, 1).unwrap();
+        let raster = Raster {
+            rect: tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap(),
+            quality: tiny_skia::FilterQuality::Bicubic,
+            source_ts: Transform::identity(),
+            source: source.as_ref(),
+            clip: None,
+        };
+        let mut buffer = [0; 5];
+        let mut canvas = PixmapMut::from_bytes(&mut buffer, 1, 1).unwrap();
+        // Outside of the canvas, and over it.
+        for (tx, drawn) in [(3.0, false), (1.0, true)] {
+            let transform = Transform::from_row(-1.0, 0.0, 0.0, 1.0, tx, 0.0);
+            let result = raster.draw_transformed(&mut canvas, transform, None);
+            assert_eq!(result.is_some(), drawn);
+        }
+    }
+
+    #[test]
+    fn the_visible_area_is_cut_at_the_canvas() {
+        use tiny_skia::Transform;
+
+        let corner = Transform::from_row(1.0, 1.0, -1.0, 1.0, -1152.0, -3200.0);
+        for (size, transform, expected) in [
+            (100.0, Transform::from_translate(10.0, 10.0), 10000.0),
+            (100.0, Transform::from_translate(-50.0, 2110.0), 2500.0),
+            (
+                9000.0,
+                Transform::from_translate(-9.0, -9.0),
+                3840.0 * 2160.0,
+            ),
+            // Only the bounding box is over the canvas.
+            (2048.0, corner, 0.0),
+        ] {
+            let rect = tiny_skia::Rect::from_xywh(0.0, 0.0, size, size).unwrap();
+            let area = visible_area(rect, transform, 3840.0, 2160.0);
+            assert!(
+                (area - expected).abs() <= expected * 1e-5,
+                "{area} {expected}"
+            );
         }
     }
 
