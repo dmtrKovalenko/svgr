@@ -7,6 +7,8 @@ use tiny_skia::IntSize;
 use crate::{cache::SvgrCache, render::TinySkiaPixmapMutExt};
 use std::sync::Arc;
 
+mod cubic;
+
 pub fn render(
     image: &usvgr::Image,
     transform: tiny_skia::Transform,
@@ -54,7 +56,15 @@ pub fn render_inner(
             );
         }
         usvgr::ImageKind::DATA(ref data) => {
-            draw_raster(data, view_box, rendering_mode, transform, pixmap, cache);
+            draw_raster(
+                data,
+                view_box,
+                rendering_mode,
+                transform,
+                pixmap,
+                cache,
+                None,
+            );
         }
     }
 }
@@ -134,6 +144,7 @@ pub fn draw_raster(
     transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
     cache: &mut SvgrCache,
+    visible: Option<tiny_skia::IntRect>,
 ) -> Option<()> {
     let raster = tiny_skia::PixmapRef::from_bytes(&img.data, img.width, img.height)?;
 
@@ -152,6 +163,30 @@ pub fn draw_raster(
     let mut quality = tiny_skia::FilterQuality::Bicubic;
     if rendering_mode == usvgr::ImageRendering::OptimizeSpeed {
         quality = tiny_skia::FilterQuality::Nearest;
+    }
+
+    // An image already at device resolution needs neither a resampled copy
+    // in each worker's cache nor a trip through the pattern shader.
+    let device = transform.pre_concat(ts);
+    if !view_box.aspect.slice
+        && !device.has_scale()
+        && !device.has_skew()
+        && device.tx.fract() == 0.0
+        && device.ty.fract() == 0.0
+        && device.tx >= 0.0
+        && device.ty >= 0.0
+        && device.tx <= pixmap.width() as f32
+        && device.ty <= pixmap.height() as f32
+    {
+        pixmap.fast_draw_pixmap(
+            device.tx as i32,
+            device.ty as i32,
+            raster,
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        return Some(());
     }
 
     let target = match cache.images {
@@ -181,29 +216,150 @@ pub fn draw_raster(
         None => (raster, ts),
     };
 
-    let pattern =
-        tiny_skia::Pattern::new(source, tiny_skia::SpreadMode::Pad, quality, 1.0, source_ts);
-    let mut paint = tiny_skia::Paint::default();
-    paint.shader = pattern;
+    let raster = Raster {
+        source,
+        source_ts,
+        quality,
+        rect: rect.to_rect(),
+        clip: view_box.aspect.slice.then(|| view_box.rect.to_rect()),
+    };
 
     if let (Some(target), Some(images)) = (&target, cache.images.as_mut()) {
         if images.seen_before(target.key) {
-            if let Some(resampled) = target.resample(rect, &paint) {
+            if let Some(mut resampled) = tiny_skia::Pixmap::new(target.width, target.height) {
+                raster.draw(&mut resampled.as_mut(), target.local, None);
                 target.draw(images.insert(target.key, img, resampled), pixmap);
                 return Some(());
             }
         }
     }
 
-    let mask = if view_box.aspect.slice {
-        pixmap.create_rect_mask(transform, view_box.rect.to_rect())
-    } else {
-        None
-    };
-
-    pixmap.fill_rect(rect.to_rect(), &paint, transform, mask.as_ref());
-
+    raster.draw(pixmap, transform, visible);
     Some(())
+}
+
+struct Raster<'a> {
+    source: tiny_skia::PixmapRef<'a>,
+    source_ts: tiny_skia::Transform,
+    quality: tiny_skia::FilterQuality,
+    rect: tiny_skia::Rect,
+    clip: Option<tiny_skia::Rect>,
+}
+
+impl Raster<'_> {
+    fn draw(
+        &self,
+        pixmap: &mut tiny_skia::PixmapMut,
+        transform: tiny_skia::Transform,
+        visible: Option<tiny_skia::IntRect>,
+    ) {
+        if self.draw_scaled(pixmap, transform, visible).is_some() {
+            return;
+        }
+        let paint = tiny_skia::Paint {
+            shader: tiny_skia::Pattern::new(
+                self.source,
+                tiny_skia::SpreadMode::Pad,
+                self.quality,
+                1.0,
+                self.source_ts,
+            ),
+            ..Default::default()
+        };
+        let mask = self
+            .clip
+            .and_then(|r| pixmap.create_rect_mask(transform, r));
+        pixmap.fill_rect(self.rect, &paint, transform, mask.as_ref());
+    }
+
+    /// Fast sampling on fully covered pixels. Let the path rasterizer handle
+    /// rotated/skewed images, fractional edges and large tiled canvases.
+    fn draw_scaled(
+        &self,
+        pixmap: &mut tiny_skia::PixmapMut,
+        transform: tiny_skia::Transform,
+        visible: Option<tiny_skia::IntRect>,
+    ) -> Option<()> {
+        if self.quality != tiny_skia::FilterQuality::Bicubic
+            || transform.has_skew()
+            || transform.sx <= 0.0
+            || transform.sy <= 0.0
+            || pixmap.width().max(pixmap.height()) >= 8192
+            || self.source.width().max(self.source.height()) >= 1 << 20
+        {
+            return None;
+        }
+        let device = transform.pre_concat(self.source_ts);
+        let inverse = device.invert()?;
+        if !inverse.has_scale() || !inverse.is_finite() {
+            return None;
+        }
+        let canvas =
+            tiny_skia::Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)?;
+        let mut bounds = self.rect.transform(transform)?.intersect(&canvas)?;
+        if let Some(clip) = self.clip {
+            bounds = bounds.intersect(&clip.transform(transform)?)?;
+        }
+        if let Some(visible) = visible {
+            bounds = bounds.intersect(&visible.to_rect())?;
+        }
+        // Keep two full pixels alongside a fractional edge. tiny-skia
+        // quantizes coverage to 1/256 and handles one-pixel strips
+        // differently. A tiny fraction can round away entirely.
+        let inset = |v: f32| if v.fract() == 0.0 { 0 } else { 2 };
+        let rect = tiny_skia::IntRect::from_ltrb(
+            bounds.left().ceil() as i32 + inset(bounds.left()),
+            bounds.top().ceil() as i32 + inset(bounds.top()),
+            bounds.right().floor() as i32 - inset(bounds.right()),
+            bounds.bottom().floor() as i32 - inset(bounds.bottom()),
+        )?;
+        if rect.to_rect() != bounds {
+            // An SVG slice can have its own independent fractional mask.
+            if self.clip.is_some() || rect.width() < 16 || rect.height() < 16 {
+                return None;
+            }
+            let paint = tiny_skia::Paint {
+                shader: tiny_skia::Pattern::new(
+                    self.source,
+                    tiny_skia::SpreadMode::Pad,
+                    self.quality,
+                    1.0,
+                    device,
+                ),
+                ..Default::default()
+            };
+            let inner = rect.to_rect();
+            // tiny-skia uses different antialiasing for transformed paths
+            // and device-space rectangles. Preserve that choice at the edges.
+            if !transform.is_identity() {
+                let mut border = tiny_skia::PathBuilder::new();
+                border.push_rect(bounds);
+                border.push_rect(inner);
+                pixmap.fill_path(
+                    &border.finish()?,
+                    &paint,
+                    tiny_skia::FillRule::EvenOdd,
+                    tiny_skia::Transform::identity(),
+                    None,
+                );
+            } else {
+                let (l, t, r, b) = (bounds.left(), bounds.top(), bounds.right(), bounds.bottom());
+                for (x0, y0, x1, y1) in [
+                    (l, t, r, inner.top()),
+                    (l, inner.bottom(), r, b),
+                    (l, inner.top(), inner.left(), inner.bottom()),
+                    (inner.right(), inner.top(), r, inner.bottom()),
+                ] {
+                    if x0 < x1 && y0 < y1 {
+                        let band = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1)?;
+                        pixmap.fill_rect(band, &paint, tiny_skia::Transform::identity(), None);
+                    }
+                }
+            }
+        }
+        cubic::draw(pixmap, self.source, rect, inverse);
+        Some(())
+    }
 }
 
 /// How many times an image drawn with `ts` and `transform` is halved before it is
@@ -344,7 +500,6 @@ struct ResampleTarget {
     height: u32,
     /// The canvas transform relative to `left` and `top`.
     local: tiny_skia::Transform,
-    clip: Option<tiny_skia::Rect>,
 }
 
 impl ResampleTarget {
@@ -414,23 +569,7 @@ impl ResampleTarget {
             width,
             height,
             local,
-            clip,
         })
-    }
-
-    /// Draws the image with `paint` into a pixmap of the size it has on the canvas.
-    fn resample(
-        &self,
-        rect: tiny_skia::NonZeroRect,
-        paint: &tiny_skia::Paint,
-    ) -> Option<tiny_skia::Pixmap> {
-        let mut resampled = tiny_skia::Pixmap::new(self.width, self.height)?;
-        let mut resampled_mut = resampled.as_mut();
-        let mask = self
-            .clip
-            .and_then(|clip| resampled_mut.create_rect_mask(self.local, clip));
-        resampled_mut.fill_rect(rect.to_rect(), paint, self.local, mask.as_ref());
-        Some(resampled)
     }
 
     fn draw(&self, resampled: &tiny_skia::Pixmap, pixmap: &mut tiny_skia::PixmapMut) {
@@ -454,6 +593,72 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaled_images_keep_fractional_edge_coverage() {
+        use tiny_skia::{FilterQuality, Paint, Pattern, Pixmap, Rect, SpreadMode, Transform};
+
+        let mut seed = 17_u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut src = Pixmap::new(66, 35).unwrap();
+        let mut dst = Pixmap::new(97, 65).unwrap();
+        for image in [&mut src, &mut dst] {
+            for pixel in image.data_mut().chunks_exact_mut(4) {
+                pixel.copy_from_slice(&random().to_ne_bytes());
+                for c in 0..3 {
+                    pixel[c] = pixel[c].min(pixel[3]);
+                }
+            }
+        }
+        for i in 0..301 {
+            let mut number = || (random() % 1024) as f32 / 1024.0;
+            let rect = Rect::from_xywh(
+                number() * 20.0 - 10.0,
+                number() * 20.0 - 10.0,
+                55.0 + number() * 55.0,
+                40.0 + number() * 40.0,
+            )
+            .unwrap();
+            // The last row nearly coincides with a pixel boundary. A
+            // one-row strip changes the coverage of the bottom corners.
+            let rect = if i == 300 {
+                Rect::from_ltrb(4.27972, 11.875, 81.65735, 44.000874).unwrap()
+            } else {
+                rect
+            };
+            let ts = if i % 2 == 0 {
+                Transform::identity()
+            } else {
+                Transform::from_scale(0.8 + number(), 0.8 + number()).post_translate(0.32, 0.9)
+            };
+            let source_ts = Transform::from_scale(rect.width() / 66.0, rect.height() / 35.0)
+                .post_translate(rect.left(), rect.top());
+            let quality = FilterQuality::Bicubic;
+            let paint = Paint {
+                shader: Pattern::new(src.as_ref(), SpreadMode::Pad, quality, 1.0, source_ts),
+                ..Default::default()
+            };
+            let mut expected = dst.clone();
+            expected.fill_rect(rect, &paint, ts, None);
+            let raster = Raster {
+                rect,
+                quality,
+                source_ts,
+                source: src.as_ref(),
+                clip: None,
+            };
+            let mut actual = dst.clone();
+            raster.draw_scaled(&mut actual.as_mut(), ts, None).unwrap();
+            for (j, (a, b)) in actual.pixels().iter().zip(expected.pixels()).enumerate() {
+                assert_eq!(a, b, "pixel {},{} in {rect:?} / {ts:?}", j % 97, j / 97);
+            }
+        }
+    }
 
     fn shift_for(scale: f32) -> Option<u32> {
         reduction_shift(
@@ -547,6 +752,7 @@ mod tests {
                     tiny_skia::Transform::identity(),
                     &mut pixmap.as_mut(),
                     &mut cache,
+                    None,
                 );
                 assert_eq!(pixmap.pixel(8, 8).unwrap().red(), frame);
             }
@@ -571,6 +777,7 @@ mod tests {
                 tiny_skia::Transform::identity(),
                 &mut pixmap.as_mut(),
                 cache,
+                None,
             );
             REDUCTIONS.get() - before
         };
@@ -693,6 +900,7 @@ mod tests {
                     tiny_skia::Transform::identity(),
                     &mut pixmap.as_mut(),
                     &mut cache,
+                    None,
                 );
             }
             let inside = pixmap.pixel(3, 3).unwrap();
