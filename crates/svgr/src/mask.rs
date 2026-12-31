@@ -65,6 +65,8 @@ pub fn apply(
     // Finish reading the layer before a nested mask reuses the cache or pool.
     let coverage = tiny_skia::Mask::from_pixmap(mask_pixmap.as_ref(), mask_type);
     if let Some(mask) = mask.mask() {
+        // The key of a cached mask does not cover the gradients that it is painted with.
+        let cache = &mut crate::SvgrCache::none();
         self::apply(mask, ctx, transform, pixmap, cache, pixmap_pool);
     }
     pixmap.apply_mask(&coverage);

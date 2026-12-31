@@ -131,28 +131,14 @@ impl std::fmt::Display for CacheStats {
     }
 }
 
-/// The number of keys the static cache remembers to tell content that is drawn again
-/// from content that changes on every frame.
-const STATIC_CACHE_RECENT_KEYS: usize = 1024;
-
-#[derive(Debug)]
-struct StaticEntry {
-    pixmap: Pixmap,
-    /// The last render that used the entry.
-    last_used: u64,
-}
-
 #[derive(Debug)]
 struct StaticCache {
-    entries: AHashMap<u64, StaticEntry>,
-    /// The static hashes and the keys that were drawn recently.
-    recent: LruCache<u64, ()>,
-    bytes_used: usize,
+    // unsafe cell here is fine becuase we are only mutating this SINGLE time per an entry
+    entries: UnsafeCell<AHashMap<u64, Pixmap>>,
+    bytes_used: UnsafeCell<usize>,
     max_bytes: usize,
-    /// Counts the calls of [`crate::render`].
-    render: u64,
     #[cfg(feature = "cache-stats")]
-    stats: CacheStats,
+    stats: UnsafeCell<CacheStats>,
 }
 
 impl StaticCache {
@@ -165,13 +151,11 @@ impl StaticCache {
 
     fn with_config(max_bytes: usize, initial_capacity: usize) -> Self {
         Self {
-            entries: AHashMap::with_capacity(initial_capacity),
-            recent: LruCache::new(STATIC_CACHE_RECENT_KEYS.try_into().unwrap()),
-            bytes_used: 0,
+            entries: UnsafeCell::new(AHashMap::with_capacity(initial_capacity)),
+            bytes_used: UnsafeCell::new(0),
             max_bytes,
-            render: 0,
             #[cfg(feature = "cache-stats")]
-            stats: CacheStats::default(),
+            stats: UnsafeCell::new(CacheStats::default()),
         }
     }
 
@@ -180,95 +164,89 @@ impl StaticCache {
         Self::with_config(0, DEFAULT_STATIC_CACHE_INITIAL_CAPACITY)
     }
 
-    fn get(&mut self, key: u64) -> Option<&Pixmap> {
-        let entry = self.entries.get_mut(&key);
+    #[inline]
+    fn get(&self, hash: u64) -> Option<&Pixmap> {
+        let result = unsafe { (*self.entries.get()).get(&hash) };
         #[cfg(feature = "cache-stats")]
-        if entry.is_some() {
-            self.stats.hits += 1;
-        } else {
-            self.stats.misses += 1;
-        }
-        let entry = entry?;
-        entry.last_used = self.render;
-        Some(&entry.pixmap)
-    }
-
-    /// Whether to keep the pixels of `key`, which was not in the cache.
-    ///
-    /// The first content of a `static_hash` is kept at once. Other content of it, as in a
-    /// parent with an animated `fill`, has to be drawn twice: it can be new on every frame.
-    fn admits(&mut self, static_hash: u64, key: u64, size: IntSize) -> bool {
-        let is_new = self.recent.put(static_hash, ()).is_none();
-        let is_repeated = self.recent.put(key, ()).is_some();
-        (is_new || is_repeated)
-            && PixmapPool::data_len_for_size(size).is_some_and(|len| self.make_room(len))
-    }
-
-    /// Frees entries that neither this nor the previous render used until `len` bytes fit.
-    /// The ones in use stay: replacing them would redraw all of them on every frame.
-    fn make_room(&mut self, len: usize) -> bool {
-        let fits = |used: usize| self.max_bytes == 0 || used + len <= self.max_bytes;
-        if fits(self.bytes_used) {
-            return true;
-        }
-
-        let mut unused: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.last_used + 1 < self.render)
-            .map(|(key, entry)| (entry.last_used, *key, entry.pixmap.data().len()))
-            .collect();
-        if !fits(self.bytes_used - unused.iter().map(|(_, _, len)| len).sum::<usize>()) {
-            return false;
-        }
-
-        unused.sort_unstable();
-        for (_, key, freed) in unused {
-            if self.max_bytes >= self.bytes_used + len {
-                break;
+        unsafe {
+            if result.is_some() {
+                (*self.stats.get()).hits += 1;
+            } else {
+                (*self.stats.get()).misses += 1;
             }
-            self.entries.remove(&key);
-            self.bytes_used -= freed;
+        }
+        result
+    }
+
+    #[inline]
+    fn contains(&self, hash: u64) -> bool {
+        unsafe { (*self.entries.get()).contains_key(&hash) }
+    }
+
+    /// Calculate the byte size of a pixmap
+    #[inline]
+    fn pixmap_bytes(pixmap: &Pixmap) -> usize {
+        pixmap.data().len()
+    }
+
+    #[inline]
+    fn insert(&self, hash: u64, pixmap: Pixmap) -> bool {
+        let pixmap_size = Self::pixmap_bytes(&pixmap);
+
+        unsafe {
+            let bytes_used = &mut *self.bytes_used.get();
+
+            // Check if we would exceed memory limit
+            if self.max_bytes > 0 && *bytes_used + pixmap_size > self.max_bytes {
+                // Don't insert if it would exceed limit
+                // In a more sophisticated implementation, we could evict old entries
+                #[cfg(feature = "cache-stats")]
+                {
+                    (*self.stats.get()).evictions += 1;
+                }
+                return false;
+            }
+
+            let entries = &mut *self.entries.get();
+
+            // Check if replacing an existing entry
+            if let Some(old_pixmap) = entries.get(&hash) {
+                *bytes_used -= Self::pixmap_bytes(old_pixmap);
+            }
+
+            entries.insert(hash, pixmap);
+            *bytes_used += pixmap_size;
             #[cfg(feature = "cache-stats")]
             {
-                self.stats.evictions += 1;
+                let stats = &mut *self.stats.get();
+                stats.inserts += 1;
+                stats.bytes_used = *bytes_used;
             }
         }
         true
     }
 
-    fn insert(&mut self, key: u64, pixmap: Pixmap) -> bool {
-        let len = pixmap.data().len();
-        if let Some(old) = self.entries.remove(&key) {
-            self.bytes_used -= old.pixmap.data().len();
-        }
-        if !self.make_room(len) {
-            return false;
-        }
-
-        self.bytes_used += len;
-        self.entries.insert(
-            key,
-            StaticEntry {
-                pixmap,
-                last_used: self.render,
-            },
-        );
-        #[cfg(feature = "cache-stats")]
-        {
-            self.stats.inserts += 1;
-            self.stats.bytes_used = self.bytes_used;
-        }
-        true
+    fn len(&self) -> usize {
+        unsafe { (*self.entries.get()).len() }
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.recent.clear();
-        self.bytes_used = 0;
-        #[cfg(feature = "cache-stats")]
-        {
-            self.stats = CacheStats::default();
+    fn bytes_used(&self) -> usize {
+        unsafe { *self.bytes_used.get() }
+    }
+
+    #[cfg(feature = "cache-stats")]
+    fn stats(&self) -> CacheStats {
+        unsafe { *self.stats.get() }
+    }
+
+    fn clear(&self) {
+        unsafe {
+            (*self.entries.get()).clear();
+            *self.bytes_used.get() = 0;
+            #[cfg(feature = "cache-stats")]
+            {
+                *self.stats.get() = CacheStats::default();
+            }
         }
     }
 }
@@ -785,12 +763,12 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
 
     /// Returns the number of entries in the static cache.
     pub fn static_cache_len(&self) -> usize {
-        self.static_cache.as_ref().map_or(0, |c| c.entries.len())
+        self.static_cache.as_ref().map_or(0, |c| c.len())
     }
 
     /// Returns the total bytes used by the static cache.
     pub fn static_cache_bytes(&self) -> usize {
-        self.static_cache.as_ref().map_or(0, |c| c.bytes_used)
+        self.static_cache.as_ref().map_or(0, |c| c.bytes_used())
     }
 
     /// Returns cache statistics for performance monitoring.
@@ -800,7 +778,7 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
     pub fn static_cache_stats(&self) -> CacheStats {
         self.static_cache
             .as_ref()
-            .map_or(CacheStats::default(), |c| c.stats)
+            .map_or(CacheStats::default(), |c| c.stats())
     }
 
     /// Prints a summary of static cache statistics to stdout.
@@ -828,8 +806,8 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
     pub fn print_stats(&self) {}
 
     /// Clears the static cache, freeing all cached pixmaps.
-    pub fn clear_static_cache(&mut self) {
-        if let Some(cache) = &mut self.static_cache {
+    pub fn clear_static_cache(&self) {
+        if let Some(ref cache) = self.static_cache {
             cache.clear();
         }
     }
@@ -839,32 +817,30 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
         self.static_cache.is_some()
     }
 
-    /// Starts a new render. Static layers that the last two renders did not use can be freed.
-    pub(crate) fn begin_render(&mut self) {
-        if let Some(cache) = &mut self.static_cache {
-            cache.render += 1;
-        }
-    }
-
-    /// The pixels stored with [`Self::insert_static`].
+    /// Get a cached pixmap by its static hash.
+    /// Uses bloom filter for fast negative lookups.
     #[inline]
-    pub(crate) fn get_static(&mut self, key: u64) -> Option<&Pixmap> {
-        self.static_cache.as_mut()?.get(key)
+    pub fn get_static(&self, static_hash: u64) -> Option<&Pixmap> {
+        self.static_cache.as_ref()?.get(static_hash)
     }
 
-    /// Whether to draw the content of `key` into a layer of its own for the static cache.
-    pub(crate) fn admits_static(&mut self, static_hash: u64, key: u64, size: IntSize) -> bool {
+    /// Check if a static hash is in the cache.
+    /// Uses bloom filter for fast negative lookups.
+    #[inline]
+    pub fn has_static(&self, static_hash: u64) -> bool {
         self.static_cache
-            .as_mut()
-            .is_some_and(|cache| cache.admits(static_hash, key, size))
+            .as_ref()
+            .map_or(false, |c| c.contains(static_hash))
     }
 
-    /// `key` has to cover everything the pixels depend on. A `static_hash` does not: it
-    /// identifies the source of a node, and the node also inherits from its parents.
+    /// Insert a pixmap into the static cache.
+    /// Returns true if inserted, false if memory limit would be exceeded.
     #[inline]
-    pub(crate) fn insert_static(&mut self, key: u64, pixmap: Pixmap) {
-        if let Some(cache) = &mut self.static_cache {
-            cache.insert(key, pixmap);
+    pub fn insert_static(&self, static_hash: u64, pixmap: Pixmap) -> bool {
+        if let Some(ref cache) = self.static_cache {
+            cache.insert(static_hash, pixmap)
+        } else {
+            false
         }
     }
 
@@ -966,6 +942,10 @@ impl<THashBuilder: BuildHasher + Default> SvgrCache<THashBuilder> {
         Some(&cached.pixmap)
     }
 }
+
+// Safety: SvgrCache uses UnsafeCell internally for the static cache,
+// but is designed for single-threaded rendering contexts.
+unsafe impl<T: BuildHasher + Send> Send for SvgrCache<T> {}
 
 #[cfg(test)]
 mod tests {

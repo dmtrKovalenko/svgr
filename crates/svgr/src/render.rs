@@ -175,23 +175,30 @@ fn render_group(
     }
     let final_transform = transform.pre_concat(group.transform());
 
+    // Check if this is a static group that can benefit from caching
     if let Some(static_hash) = group.static_hash() {
-        if cache.has_static_cache()
-            && render_static_group(
+        if cache.has_static_cache() {
+            // Check if already cached
+            if let Some(cached) = cache.get_static(static_hash) {
+                draw_cached_static_group(group, cached, ctx, transform, pixmap);
+                return Some(());
+            }
+
+            render_and_cache_static_group(
                 group,
                 static_hash,
                 ctx,
-                final_transform,
+                transform,
                 pixmap,
                 cache,
                 pixmap_pool,
-            )?
-        {
+            )?;
+
             return Some(());
         }
     }
 
-    // Not static, or not worth a layer in the static cache
+    // Non-static or small group - use original rendering path
     if !group.should_isolate() {
         render_nodes(group, ctx, final_transform, pixmap, cache, pixmap_pool);
     } else {
@@ -407,100 +414,104 @@ fn filter_bounds(
     expand_layer_bbox(source)?.make_outset(pad_x, pad_y)
 }
 
-/// Draws a static group from the static cache, or into a new layer of it. Returns `false`
-/// when the cache does not take the group, then nothing is drawn.
-fn render_static_group(
+/// Render a static group to a sub-pixmap and cache it
+fn render_and_cache_static_group(
     group: &usvgr::Group,
     static_hash: u64,
     ctx: &Context,
-    transform: tiny_skia::Transform,
+    parent_transform: tiny_skia::Transform,
     pixmap: &mut tiny_skia::PixmapMut,
     cache: &mut crate::cache::SvgrCache,
     pixmap_pool: &crate::cache::PixmapPool,
-) -> Option<bool> {
-    // Draw at the scale of the canvas and place the layer at whole pixels, like
-    // `render_isolated_group`. Scaling a cached layer would blur its edges.
-    let bounds = layer_bounds(group, transform)?;
-    let ibbox = crate::geom::fit_to_rect(bounds, ctx.max_bbox)?;
+) -> Option<()> {
+    // Render at canvas scale (final_transform) rather than parent-local space.
+    // The old approach rendered at parent-local scale then drew back with a
+    // draw_transform that included the viewbox scale (e.g. 0.333x), causing
+    // bilinear downscaling of the large sub-pixmap and making its rectangular
+    // boundary visible as a blurred box. Matching render_isolated_group's
+    // approach (render at canvas scale, draw back at integer position with
+    // identity transform) eliminates both artifacts.
+    let final_transform = parent_transform.pre_concat(group.transform());
+    let final_ibbox = layer_bounds(group, final_transform)?;
+    let final_ibbox = crate::geom::fit_to_rect(final_ibbox, ctx.max_bbox)?;
+
+    // Allocate sub-pixmap sized to the canvas-space bounding box.
+    let mut sub_pixmap = pixmap_pool.take_or_allocate(final_ibbox.width(), final_ibbox.height())?;
+
+    // Shift so that final_ibbox.top-left maps to (0,0) in the sub-pixmap,
+    // then apply the full canvas-scale transform (parent + group).
+    let render_transform =
+        tiny_skia::Transform::from_translate(-(final_ibbox.x() as f32), -(final_ibbox.y() as f32))
+            .pre_concat(final_transform);
+
+    // Render children to sub-pixmap
+    render_nodes(
+        group,
+        ctx,
+        render_transform,
+        &mut sub_pixmap.as_mut(),
+        cache,
+        pixmap_pool,
+    );
+
+    // Apply group effects (filters, clip-path, mask) if any
+    if group.should_isolate() {
+        apply_group_effects(
+            group,
+            render_transform,
+            &mut sub_pixmap,
+            cache,
+            ctx,
+            pixmap_pool,
+        );
+    }
+
+    // Store in static cache (permanent, no eviction)
+    cache.insert_static(static_hash, sub_pixmap);
+
+    // Draw from cache
+    if let Some(cached) = cache.get_static(static_hash) {
+        draw_cached_static_group(group, cached, ctx, parent_transform, pixmap);
+    }
+
+    Some(())
+}
+
+/// Draw a cached static group to the target pixmap
+fn draw_cached_static_group(
+    group: &usvgr::Group,
+    cached: &tiny_skia::Pixmap,
+    ctx: &Context,
+    parent_transform: tiny_skia::Transform,
+    pixmap: &mut tiny_skia::PixmapMut,
+) {
+    // Recompute the canvas-space bounding box exactly as it was at render time
+    // so we know where to place the cached sub-pixmap.
+    let final_transform = parent_transform.pre_concat(group.transform());
+    let Some(final_ibbox) = layer_bounds(group, final_transform) else {
+        return;
+    };
+    let Some(final_ibbox) = crate::geom::fit_to_rect(final_ibbox, ctx.max_bbox) else {
+        return;
+    };
+
     let paint = tiny_skia::PixmapPaint {
         opacity: group.opacity().get(),
         blend_mode: convert_blend_mode(group.blend_mode()),
         quality: tiny_skia::FilterQuality::Bilinear,
     };
-    let mut draw = |layer: &tiny_skia::Pixmap| {
-        pixmap.fast_draw_pixmap(
-            ibbox.x(),
-            ibbox.y(),
-            layer.as_ref(),
-            &paint,
-            tiny_skia::Transform::identity(),
-            None,
-        );
-    };
 
-    let key = static_layer_key(group, static_hash, transform, bounds, ibbox);
-    if let Some(layer) = cache.get_static(key) {
-        draw(layer);
-        return Some(true);
-    }
-    if !cache.admits_static(static_hash, key, ibbox.size()) {
-        return Some(false);
-    }
-
-    let mut layer = pixmap_pool.take_or_allocate(ibbox.width(), ibbox.height())?;
-    let layer_transform =
-        tiny_skia::Transform::from_translate(-(ibbox.x() as f32), -(ibbox.y() as f32))
-            .pre_concat(transform);
-    render_nodes(
-        group,
-        ctx,
-        layer_transform,
-        &mut layer.as_mut(),
-        cache,
-        pixmap_pool,
+    // The sub-pixmap was rendered at canvas scale with final_ibbox.top-left at (0,0).
+    // Draw it back at the integer canvas position with identity transform — no downscaling,
+    // no bilinear filtering artifacts from the viewbox scale.
+    pixmap.fast_draw_pixmap(
+        final_ibbox.x(),
+        final_ibbox.y(),
+        cached.as_ref(),
+        &paint,
+        tiny_skia::Transform::identity(),
+        None,
     );
-    if group.should_isolate() {
-        apply_group_effects(group, layer_transform, &mut layer, cache, ctx, pixmap_pool);
-    }
-
-    draw(&layer);
-    cache.insert_static(key, layer);
-    Some(true)
-}
-
-/// Everything the layer of a static group depends on. `static_hash` is the source of the
-/// group. What the group inherits, such as a `fill`, and how it is scaled can still change,
-/// so the resolved content is a part of the key.
-fn static_layer_key(
-    group: &usvgr::Group,
-    static_hash: u64,
-    transform: tiny_skia::Transform,
-    bounds: tiny_skia::IntRect,
-    visible: tiny_skia::IntRect,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = usvgr::ahash::AHasher::default();
-    static_hash.hash(&mut hasher);
-    if group.content_hash(&mut hasher).is_none() {
-        // The content is only known together with its position.
-        group.hash(&mut hasher);
-    }
-    for value in [
-        transform.sx,
-        transform.kx,
-        transform.ky,
-        transform.sy,
-        // The same content at another whole pixel has the same layer.
-        transform.tx - transform.tx.floor(),
-        transform.ty - transform.ty.floor(),
-    ] {
-        value.to_bits().hash(&mut hasher);
-    }
-    // The canvas can cut the layer.
-    (visible.x() - bounds.x(), visible.y() - bounds.y()).hash(&mut hasher);
-    (visible.width(), visible.height()).hash(&mut hasher);
-    hasher.finish()
 }
 
 fn render_isolated_group(

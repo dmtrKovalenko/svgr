@@ -13,7 +13,7 @@ pub use svgrtypes::{Align, AspectRatio};
 
 pub use tiny_skia_path;
 
-use crate::hashers::{hash_fields, impl_hash};
+use crate::hashers::{impl_hash, CustomHash};
 use crate::PreloadedImageData;
 
 pub use self::geom::*;
@@ -1120,48 +1120,26 @@ impl Group {
     fn hash_impl<H: std::hash::Hasher>(&self, state: &mut H, nested: bool) {
         use std::hash::Hash;
 
-        // No `..`, a new field has to be hashed or skipped here.
-        let Self {
-            id,
-            transform,
-            abs_transform,
-            opacity,
-            blend_mode,
-            isolate,
-            clip_path,
-            is_context_element: _, // used during parsing
-            mask,
-            filters,
-            bounding_box,
-            abs_bounding_box,
-            stroke_bounding_box,
-            abs_stroke_bounding_box,
-            layer_bounding_box,
-            abs_layer_bounding_box,
-            children,
-            static_hash: _, // identifies the source of the group, not its resolved content
-        } = self;
-
-        hash_fields!(state, id, transform, abs_transform);
+        self.id.hash(state);
+        self.transform.custom_hash(state);
+        self.abs_transform.custom_hash(state);
         if nested {
-            hash_fields!(state, opacity, blend_mode);
+            self.opacity.hash(state);
+            (self.blend_mode as u8).hash(state);
         }
-        hash_fields!(
-            state,
-            isolate,
-            clip_path,
-            mask,
-            filters,
-            bounding_box,
-            abs_bounding_box,
-            stroke_bounding_box,
-            abs_stroke_bounding_box,
-            layer_bounding_box,
-            abs_layer_bounding_box,
-        );
+        self.isolate.hash(state);
+        self.clip_path.hash(state);
+        self.mask.hash(state);
+        self.filters.hash(state);
+        self.bounding_box.custom_hash(state);
+        self.abs_bounding_box.custom_hash(state);
+        self.stroke_bounding_box.custom_hash(state);
+        self.abs_stroke_bounding_box.custom_hash(state);
+        self.layer_bounding_box.custom_hash(state);
+        self.abs_layer_bounding_box.custom_hash(state);
 
-        children.len().hash(state);
-        for child in children {
+        self.children.len().hash(state);
+        for child in &self.children {
             match child {
                 Node::Group(group) => {
                     std::mem::discriminant(child).hash(state);
@@ -1190,53 +1168,50 @@ impl Group {
         state: &mut H,
         include_transform: bool,
     ) -> Option<()> {
+        use crate::hashers::CustomHash;
         use std::hash::Hash;
 
-        // No `..`, a new field has to be hashed or skipped here.
-        let Self {
-            id: _,
-            transform,
-            opacity,
-            blend_mode,
-            isolate,
-            clip_path,
-            is_context_element: _, // used during parsing
-            mask,
-            filters,
-            children,
-            static_hash: _, // identifies the source of the group, not its resolved content
-            // where the group is, or follows from its children
-            abs_transform: _,
-            bounding_box: _,
-            abs_bounding_box: _,
-            stroke_bounding_box: _,
-            abs_stroke_bounding_box: _,
-            layer_bounding_box: _,
-            abs_layer_bounding_box: _,
-        } = self;
-
-        if clip_path.is_some() || mask.is_some() {
+        if self.clip_path.is_some() || self.mask.is_some() {
             return None;
         }
 
         // the outermost group's opacity and blend mode apply when its layer is drawn
         if include_transform {
-            hash_fields!(state, transform, opacity, blend_mode);
+            self.transform.custom_hash(state);
+            self.opacity.hash(state);
+            (self.blend_mode as u8).hash(state);
         }
-        hash_fields!(state, isolate, filters);
+        self.isolate.hash(state);
+        self.filters.hash(state);
 
-        children.len().hash(state);
-        for child in children {
-            std::mem::discriminant(child).hash(state);
+        self.children.len().hash(state);
+        for child in &self.children {
             match child {
-                Node::Group(group) => group.content_hash_impl(state, true)?,
-                Node::Text(text) => text.flattened().content_hash_impl(state, true)?,
-                Node::Path(path) => path.content_hash(state),
-                Node::FastShape(shape) => {
-                    // The data is only the bounding rectangle, so the kind tells shapes apart.
-                    let FastShape { kind, path } = &**shape;
-                    kind.hash(state);
-                    path.content_hash(state);
+                Node::Group(group) => {
+                    0u8.hash(state);
+                    group.content_hash_impl(state, true)?;
+                }
+                Node::Text(text) => {
+                    1u8.hash(state);
+                    text.flattened().content_hash_impl(state, true)?;
+                }
+                Node::Path(_) | Node::FastShape(_) => {
+                    let path = match child {
+                        // The data is only the bounding rectangle, so the kind tells shapes apart.
+                        Node::FastShape(shape) => {
+                            shape.kind.hash(state);
+                            &shape.path
+                        }
+                        Node::Path(path) => path,
+                        _ => unreachable!(),
+                    };
+                    2u8.hash(state);
+                    path.visibility.hash(state);
+                    path.fill.hash(state);
+                    path.stroke.hash(state);
+                    path.paint_order.hash(state);
+                    path.rendering_mode.hash(state);
+                    path.data.custom_hash(state);
                 }
                 Node::Image(_) => return None,
             }
@@ -1624,36 +1599,6 @@ impl_hash!(struct Path {
 });
 
 impl Path {
-    /// Hashes what the path draws, without its position.
-    fn content_hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // No `..`, a new field has to be hashed or skipped here.
-        let Self {
-            id: _,
-            visibility,
-            fill,
-            stroke,
-            paint_order,
-            rendering_mode,
-            data,
-            static_hash: _, // identifies the source of the path, not its resolved content
-            // where the path is, or follows from its data and stroke
-            abs_transform: _,
-            bounding_box: _,
-            abs_bounding_box: _,
-            stroke_bounding_box: _,
-            abs_stroke_bounding_box: _,
-        } = self;
-        hash_fields!(
-            state,
-            visibility,
-            fill,
-            stroke,
-            paint_order,
-            rendering_mode,
-            data
-        );
-    }
-
     pub(crate) fn new_simple(data: Arc<tiny_skia_path::Path>) -> Option<Self> {
         Self::new(
             String::new(),
