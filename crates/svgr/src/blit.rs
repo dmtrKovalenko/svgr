@@ -8,6 +8,9 @@
 
 use tiny_skia::{BlendMode, Mask, PixmapMut, PixmapPaint, PixmapRef, Transform};
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 pub(crate) trait FastDrawPixmap {
     /// Same as `draw_pixmap`, faster for source-over without a transform or a mask.
     fn fast_draw_pixmap(
@@ -168,6 +171,9 @@ fn source_over(dst: &mut PixmapMut, x: i32, y: i32, src: PixmapRef, opacity: f32
     let src_data = src.data();
     let dst_data = dst.data_mut();
 
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = row_len >= 32 && std::is_x86_feature_detected!("avx2");
+
     for row in top..bottom {
         // Offsets into a large pixmap do not fit i32.
         let src_start = ((row - y) as usize * src_width as usize + (left - x) as usize) * 4;
@@ -175,6 +181,12 @@ fn source_over(dst: &mut PixmapMut, x: i32, y: i32, src: PixmapRef, opacity: f32
         let src_row = &src_data[src_start..src_start + row_len];
         let dst_row = &mut dst_data[dst_start..dst_start + row_len];
 
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: AVX2 was checked once before entering the row loop.
+            unsafe { avx2::row(dst_row, src_row, opacity) };
+            continue;
+        }
         blend_row(dst_row, src_row, opacity);
     }
 }
@@ -537,6 +549,16 @@ pub(crate) fn source_over_translated(
     src: PixmapRef,
     opacity: f32,
 ) {
+    translate::<true>(dst, x, y, src, opacity);
+}
+
+fn translate<const VECTORIZE: bool>(
+    dst: &mut PixmapMut,
+    x: f32,
+    y: f32,
+    src: PixmapRef,
+    opacity: f32,
+) {
     let (left, top) = (x.floor(), y.floor());
     let (fx, fy) = (x - left, y - top);
     if fx == 0.0 && fy == 0.0 && left >= 0.0 && top >= 0.0 {
@@ -588,6 +610,8 @@ pub(crate) fn source_over_translated(
     if first >= last {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = VECTORIZE && std::is_x86_feature_detected!("avx2");
     for row in top.max(0)
         ..top
             .saturating_add(src_height)
@@ -595,7 +619,35 @@ pub(crate) fn source_over_translated(
             .min(dst_height)
     {
         let sy = row - top;
-        for column in first..last {
+        #[cfg(target_arch = "x86_64")]
+        let (start, end) = if use_avx2 && sy > 0 && sy < src_height {
+            let start = (left + 1).max(first);
+            let count = (left.saturating_add(src_width).min(last) - start).max(0) / 8 * 8;
+            if count != 0 {
+                let src_stride = src_width as usize * 4;
+                let index = sy as usize * src_stride + (start - left - 1) as usize * 4;
+                let dst = (row as usize * dst_width as usize + start as usize) * 4;
+                let len = count as usize * 4;
+                // SAFETY: AVX2 was detected. Only interior columns and rows
+                // have the four samples needed by the vectorized blit.
+                unsafe {
+                    avx2::translated_row(
+                        &mut dst_data[dst..dst + len],
+                        &src_data[index..index + len + 4],
+                        &src_data[index - src_stride..index - src_stride + len + 4],
+                        wx,
+                        wy,
+                        opacity,
+                    );
+                }
+            }
+            (start, start + count)
+        } else {
+            (first, first)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (start, end) = (first, first);
+        for column in (first..start).chain(end..last) {
             let sx = column - left;
             // the destination pixel mixes the source pixels at (sx - 1, sy - 1) .. (sx, sy)
             let samples = [
@@ -661,6 +713,41 @@ mod tests {
             pixel[3] = alpha;
         }
         pixmap
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vector_blits_match_scalar_at_all_opacities() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x9abe_deaf;
+        for i in 0..=256 {
+            let width = 8 + i % 49;
+            let src = random_premultiplied(width, 9, &mut seed);
+            let dst = random_premultiplied(width, 9, &mut seed);
+            let opacity = i as f32 / 256.0;
+
+            let mut reference = dst.clone();
+            blend_row(reference.data_mut(), src.data(), opacity);
+            let mut actual = dst.clone();
+            // SAFETY: AVX2 was detected above.
+            unsafe { avx2::row(actual.data_mut(), src.data(), opacity) };
+            assert_eq!(actual.data(), reference.data(), "opacity {opacity}");
+
+            // Cross both borders, all subpixel weights and all SIMD tail lengths.
+            let x = (i % 7) as f32 - 3.0 + opacity;
+            let y = (i % 5) as f32 - 2.0 + ((i * 137) % 257) as f32 / 256.0;
+            let mut reference = dst.clone();
+            translate::<false>(&mut reference.as_mut(), x, y, src.as_ref(), opacity);
+            let mut actual = dst;
+            source_over_translated(&mut actual.as_mut(), x, y, src.as_ref(), opacity);
+            assert_eq!(
+                actual.data(),
+                reference.data(),
+                "translated {x}, {y}, {opacity}"
+            );
+        }
     }
 
     #[test]

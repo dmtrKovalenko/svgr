@@ -4,6 +4,9 @@
 
 use tiny_skia::{IntRect, PixmapMut, PixmapRef, Transform};
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 type Pixel = [u8; 4];
 type Color = [f32; 4];
 const UNIT: f32 = 1.0 / 255.0;
@@ -21,6 +24,11 @@ struct Taps {
 impl Taps {
     fn indices(&self) -> [u32; 4] {
         self.offsets.map(|v| self.first + u32::from(v))
+    }
+    /// Bound the residual background contribution when all taps are opaque.
+    #[cfg(target_arch = "x86_64")]
+    fn unit_sum(&self) -> bool {
+        (self.weight.map(f64::from).iter().sum::<f64>() - 1.0).abs() <= 5e-7
     }
 
     fn new(position: f32, limit: u32) -> Self {
@@ -55,7 +63,13 @@ pub(super) fn draw(dst: &mut PixmapMut, src: PixmapRef, bounds: IntRect, inverse
     // when adding one across a power of two, skipping an input row.
     const SLOTS: usize = 5;
     let mut rows: [_; SLOTS] = std::array::from_fn(|_| vec![[0.0; 4]; xtaps.len()]);
+    #[cfg(target_arch = "x86_64")]
+    let unit_x = xtaps.iter().all(Taps::unit_sum);
+    #[cfg(target_arch = "x86_64")]
+    let mut opaque = [false; SLOTS];
     let mut ready = [None; SLOTS];
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::is_x86_feature_detected!("avx2");
     for y in bounds.top()..bounds.bottom() {
         let ytaps = Taps::new((y as f32 + 0.5) * inverse.sy + inverse.ty, src.height());
         let indices = ytaps.indices();
@@ -64,6 +78,14 @@ pub(super) fn draw(dst: &mut PixmapMut, src: PixmapRef, bounds: IntRect, inverse
         for (&sy, input) in indices.iter().zip(inputs) {
             let slot = sy as usize % SLOTS;
             if ready[slot] != Some(sy) {
+                #[cfg(target_arch = "x86_64")]
+                if avx2 {
+                    // SAFETY: AVX2 was detected above.
+                    opaque[slot] = unsafe { avx2::horizontal(input, &xtaps, &mut rows[slot]) };
+                } else {
+                    horizontal(input, &xtaps, &mut rows[slot]);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
                 horizontal(input, &xtaps, &mut rows[slot]);
                 ready[slot] = Some(sy);
             }
@@ -71,9 +93,27 @@ pub(super) fn draw(dst: &mut PixmapMut, src: PixmapRef, bounds: IntRect, inverse
         let start = y as usize * dst_width + bounds.left() as usize;
         let dst_row = &mut dst_data[start..start + xtaps.len()];
         let filtered = indices.map(|sy| rows[sy as usize % SLOTS].as_slice());
+        #[cfg(target_arch = "x86_64")]
+        let done = if avx2 {
+            // SAFETY: AVX2 was detected above. The last odd pixel stays scalar.
+            unsafe {
+                if unit_x
+                    && ytaps.unit_sum()
+                    && indices.iter().all(|&sy| opaque[sy as usize % SLOTS])
+                {
+                    avx2::vertical::<true>(dst_row, filtered, &xtaps, &ytaps, &inputs)
+                } else {
+                    avx2::vertical::<false>(dst_row, filtered, &xtaps, &ytaps, &inputs)
+                }
+            }
+        } else {
+            0
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = 0;
         let [a, b, c, d] = filtered;
         let [wa, wb, wc, wd] = ytaps.weight;
-        for (i, dst) in dst_row.iter_mut().enumerate() {
+        for (i, dst) in dst_row.iter_mut().enumerate().skip(done) {
             let color = std::array::from_fn(|ch| {
                 a[i][ch] * wa + b[i][ch] * wb + c[i][ch] * wc + d[i][ch] * wd
             });
@@ -87,14 +127,17 @@ pub(super) fn draw(dst: &mut PixmapMut, src: PixmapRef, bounds: IntRect, inverse
     }
 }
 
-fn horizontal(src: &[Pixel], taps: &[Taps], dst: &mut [Color]) {
+fn horizontal(src: &[Pixel], taps: &[Taps], dst: &mut [Color]) -> bool {
+    let mut alpha = 255;
     for (taps, color) in taps.iter().zip(dst) {
         let [a, b, c, d] = taps.indices().map(|i| src[i as usize]);
+        alpha &= a[3] & b[3] & c[3] & d[3];
         let [wa, wb, wc, wd] = taps.weight;
         *color = std::array::from_fn(|ch| {
             (a[ch] as f32 * wa + b[ch] as f32 * wb + c[ch] as f32 * wc + d[ch] as f32 * wd) * UNIT
         });
     }
+    alpha == 255
 }
 
 // Changing the order of floating-point additions can change how an 8-bit
@@ -103,6 +146,10 @@ fn horizontal(src: &[Pixel], taps: &[Taps], dst: &mut [Color]) {
 // sums have errors below 1.44 * 20u and 1.44 * 12u respectively (including
 // products and normalization). Even after source-over combines the errors
 // in color and alpha, the difference is smaller than 0.002 byte units.
+// If every tap is opaque and both axes pass unit_sum(), the 16-tap
+// alpha differs from 1 by at most 1.01e-6 + 1.44 * 20u. Omitting the
+// backdrop thus contributes at most 0.0007 byte units. The filtered
+// color contributes at most 1.44 * 32u * 255 < 0.00071 more.
 // Near a half-integer, fall back to tiny-skia's exact order of operations.
 #[inline]
 fn blend(color: Color, dst: Pixel) -> (Pixel, bool) {
