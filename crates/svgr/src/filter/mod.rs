@@ -355,6 +355,46 @@ impl Image {
     }
 }
 
+/// Removes the color of transparent pixels, like blending onto a transparent pixmap does.
+/// A filter that makes such a pixel visible would show it.
+fn clear_transparent(pixmap: &mut tiny_skia::Pixmap) {
+    for p in pixmap.data_mut().as_rgba_mut() {
+        let visible = if p.a == 0 { 0 } else { 255 };
+        p.r &= visible;
+        p.g &= visible;
+        p.b &= visible;
+    }
+}
+
+/// A pixmap of the size of `region` that holds `image`, the first layer of a primitive
+/// that draws its inputs on top of each other. The buffer of an image that nothing else
+/// reads is taken as it is, otherwise the image is copied: both are cheaper than
+/// blending it onto a new transparent pixmap.
+fn first_layer(
+    image: Image,
+    region: IntRect,
+    pixmap_pool: &crate::cache::PixmapPool,
+) -> Result<tiny_skia::Pixmap, Error> {
+    if image.width() == region.width() && image.height() == region.height() {
+        let mut pixmap = image.take()?;
+        clear_transparent(&mut pixmap);
+        return Ok(pixmap);
+    }
+
+    let mut pixmap = pixmap_pool
+        .take_or_allocate(region.width(), region.height())
+        .ok_or(Error::NoResults)?;
+    pixmap.fast_draw_pixmap(
+        0,
+        0,
+        image.as_ref().as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        tiny_skia::Transform::identity(),
+        None,
+    );
+    Ok(pixmap)
+}
+
 struct FilterResult {
     name: String,
     image: Image,
@@ -495,7 +535,8 @@ fn apply_inner(
             }
         }?;
 
-        if subregion != region && subregion.contains(&region) {
+        let fills_region = result.width() == region.width() && result.height() == region.height();
+        if subregion != region && fills_region && subregion.contains(&region) {
             // Nothing in the allocated buffer needs clearing. Retain the
             // original primitive region for subsequent feTile/feOffset.
             result.region = subregion;
@@ -752,18 +793,7 @@ fn apply_blend(
     let input1 = input1.into_color_space(cs)?;
     let input2 = input2.into_color_space(cs)?;
 
-    let mut pixmap = pixmap_pool
-        .take_or_allocate(region.width(), region.height())
-        .ok_or(Error::NoResults)?;
-
-    pixmap.fast_draw_pixmap(
-        0,
-        0,
-        input2.as_ref().as_ref(),
-        &tiny_skia::PixmapPaint::default(),
-        tiny_skia::Transform::identity(),
-        None,
-    );
+    let mut pixmap = first_layer(input2, region, pixmap_pool)?;
 
     pixmap.fast_draw_pixmap(
         0,
@@ -883,11 +913,18 @@ fn apply_merge(
     results: &[FilterResult],
     pixmap_pool: &crate::cache::PixmapPool,
 ) -> Result<Image, Error> {
-    let mut pixmap = pixmap_pool
-        .take_or_allocate(region.width(), region.height())
-        .ok_or(Error::NoResults)?;
+    let mut inputs = fe.inputs().iter();
+    let mut pixmap = match inputs.next() {
+        Some(input) => {
+            let input = get_input(input, region, source, results)?;
+            first_layer(input.into_color_space(cs)?, region, pixmap_pool)?
+        }
+        None => pixmap_pool
+            .take_or_allocate(region.width(), region.height())
+            .ok_or(Error::NoResults)?,
+    };
 
-    for input in fe.inputs() {
+    for input in inputs {
         let input = get_input(input, region, source, results)?;
         let input = input.into_color_space(cs)?;
         pixmap.fast_draw_pixmap(
@@ -1276,6 +1313,7 @@ fn apply_to_canvas(input: Image, pixmap: &mut tiny_skia::Pixmap) -> Result<(), E
     // buffer. Move it instead of clearing and compositing an entire canvas.
     if input.width() == pixmap.width() && input.height() == pixmap.height() {
         *pixmap = input.take()?;
+        clear_transparent(pixmap);
         return Ok(());
     }
     pixmap.fill(tiny_skia::Color::TRANSPARENT);

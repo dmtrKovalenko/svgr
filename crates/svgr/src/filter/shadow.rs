@@ -58,6 +58,12 @@ fn flood_colors(fe: &usvgr::filter::Flood, cs: ColorInterpolation) -> Palette {
 /// evaluator. In particular the latter can pad a pixmap's negative edge.
 pub(super) fn apply(filter: &Filter, ts: Transform, source: &mut Pixmap) -> Option<()> {
     let primitives = filter.primitives();
+    let canvas = tiny_skia::IntRect::from_xywh(0, 0, source.width(), source.height())?;
+    if !filter.rect().transform(ts)?.to_int_rect().contains(&canvas)
+        || primitives.iter().any(|p| p.rect() != filter.rect())
+    {
+        return None;
+    }
     let cs = primitives.last()?.color_interpolation();
     let (sx, sy, dx, dy, colors) = match primitives {
         [primitive] => {
@@ -132,12 +138,6 @@ pub(super) fn apply(filter: &Filter, ts: Transform, source: &mut Pixmap) -> Opti
         }
         _ => return None,
     };
-    let canvas = tiny_skia::IntRect::from_xywh(0, 0, source.width(), source.height())?;
-    if !filter.rect().transform(ts)?.to_int_rect().contains(&canvas)
-        || primitives.iter().any(|p| p.rect() != filter.rect())
-    {
-        return None;
-    }
     let (dx, dy) = scale_coordinates(dx, dy, ts)?;
     if dx < 0.0 || dy < 0.0 || dx >= source.width() as f32 || dy >= source.height() as f32 {
         return None;
