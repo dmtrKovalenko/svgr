@@ -238,13 +238,19 @@ fn layer_bounds(
         return Some(bounds);
     };
     // tiny-skia draws in tiles above this size, which rounds edges differently.
-    if bounds.width().max(bounds.height()) > 8191 {
+    if bounds.width().max(bounds.height()) > 8191 || !is_precise(transform) {
         return Some(bounds);
     }
     // Moving the sampling origin changes subpixel rounding, even for the
     // curved edge of a clip over a tiled pattern. Only trim right and bottom.
     let tight = bounds.intersect(&visible)?;
     tiny_skia::IntRect::from_ltrb(bounds.left(), bounds.top(), tight.right(), tight.bottom())
+}
+
+/// `f32` cannot hold the subpixel position of a large offset, so content can be drawn
+/// pixels away from where its bounds are.
+fn is_precise(transform: tiny_skia::Transform) -> bool {
+    transform.tx.abs().max(transform.ty.abs()) < 65536.0
 }
 
 fn clip_bounds(
@@ -286,7 +292,11 @@ fn clip_bounds(
         });
     }
     let bounds = bounds?.to_non_zero_rect()?;
-    expand_layer_bbox(bounds.transform(transform.pre_concat(clip.transform()))?)
+    let transform = transform.pre_concat(clip.transform());
+    if !is_precise(transform) {
+        return None;
+    }
+    expand_layer_bbox(bounds.transform(transform)?)
 }
 
 // A tiled background can cover many times the canvas behind a small clip.
