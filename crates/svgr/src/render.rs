@@ -86,6 +86,28 @@ pub fn render_nodes(
     cache: &mut crate::cache::SvgrCache,
     pixmap_pool: &crate::cache::PixmapPool,
 ) {
+    // A video viewport often shows only a small part of a scaled frame.
+    // Skip hidden samples without moving the origin of the image shader.
+    if let (Some(clip), [], [usvgr::Node::Image(image)]) =
+        (parent.clip_path(), parent.filters(), parent.children())
+    {
+        if let (usvgr::ImageKind::DATA(data), Some(bounds)) =
+            (image.kind(), crate::clip::pixel_rect(clip, transform))
+        {
+            if image.visibility() == usvgr::Visibility::Visible {
+                crate::image::draw_raster(
+                    data,
+                    image.view_box(),
+                    image.rendering_mode(),
+                    transform,
+                    pixmap,
+                    cache,
+                    Some(bounds),
+                );
+            }
+            return;
+        }
+    }
     for node in parent.children() {
         render_node(node, ctx, transform, pixmap, cache, pixmap_pool);
     }

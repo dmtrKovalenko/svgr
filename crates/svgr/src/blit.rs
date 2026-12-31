@@ -169,8 +169,9 @@ fn source_over(dst: &mut PixmapMut, x: i32, y: i32, src: PixmapRef, opacity: f32
     let dst_data = dst.data_mut();
 
     for row in top..bottom {
-        let src_start = (((row - y) * src_width + (left - x)) * 4) as usize;
-        let dst_start = ((row * dst_width + left) * 4) as usize;
+        // Offsets into a large pixmap do not fit i32.
+        let src_start = ((row - y) as usize * src_width as usize + (left - x) as usize) * 4;
+        let dst_start = (row as usize * dst_width as usize + left as usize) * 4;
         let src_row = &src_data[src_start..src_start + row_len];
         let dst_row = &mut dst_data[dst_start..dst_start + row_len];
 
