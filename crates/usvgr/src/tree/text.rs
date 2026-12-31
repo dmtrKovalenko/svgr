@@ -673,7 +673,7 @@ impl_hash!(struct Text {
     id, rendering_mode, dx, dy, rotate, writing_mode, chunks, abs_transform, bounding_box,
     abs_bounding_box, stroke_bounding_box, abs_stroke_bounding_box, flattened,
 } skip {
-    static_hash, // identifies the source of the text, not its resolved content
+    static_hash, // a cache key of its own
     #[cfg(feature = "text")]
     layouted, // `flattened` has its outlines
 });

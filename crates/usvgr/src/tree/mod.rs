@@ -1595,7 +1595,7 @@ impl_hash!(struct Path {
     id, visibility, fill, stroke, paint_order, rendering_mode, data, abs_transform, bounding_box,
     abs_bounding_box, stroke_bounding_box, abs_stroke_bounding_box,
 } skip {
-    static_hash, // identifies the source of the path, not its resolved content
+    static_hash, // a cache key of its own
 });
 
 impl Path {

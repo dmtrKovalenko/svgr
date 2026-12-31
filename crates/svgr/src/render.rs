@@ -988,5 +988,38 @@ mod tests {
             let cached = render(&svg, &mut cache);
             assert!(cached.data() == expected.data(), "stale layer for {inner}");
         }
+
+        // The id of a gradient or a pattern stays the same when its content changes.
+        for color in ["red", "lime"] {
+            for (id, paint) in [
+                (
+                    "l",
+                    format!(
+                        r#"<linearGradient id="l"><stop stop-color="{color}"/><stop offset="1"/></linearGradient>"#
+                    ),
+                ),
+                (
+                    "r",
+                    format!(
+                        r#"<radialGradient id="r"><stop stop-color="{color}"/><stop offset="1"/></radialGradient>"#
+                    ),
+                ),
+                (
+                    "p",
+                    format!(
+                        r#"<pattern id="p" width="1" height="1"><rect width="9" height="9" fill="{color}"/></pattern>"#
+                    ),
+                ),
+            ] {
+                let svg = format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">{paint}
+                        <g opacity="0.9" fill="url(#{id})"><rect width="20" height="20"/><rect x="9" width="20" height="20"/></g>
+                    </svg>"#
+                );
+                let expected = render(&svg, &mut crate::SvgrCache::none());
+                let cached = render(&svg, &mut cache);
+                assert!(cached.data() == expected.data(), "stale {color} {id}");
+            }
+        }
     }
 }
