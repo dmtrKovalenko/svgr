@@ -22,7 +22,12 @@ const STEPS: usize = 5;
 pub fn apply(sigma_x: f64, sigma_y: f64, src: ImageRefMut, only_alpha: bool) {
     let boxes_horz = create_box_gauss(sigma_x as f32);
     let boxes_vert = create_box_gauss(sigma_y as f32);
-    if boxes_horz.iter().chain(&boxes_vert).all(|&n| n <= 127) {
+    // A huge deviation overflows to a negative size.
+    if boxes_horz
+        .iter()
+        .chain(&boxes_vert)
+        .all(|n| (1..=127).contains(n))
+    {
         let (width, height) = (src.width as usize, src.height as usize);
         if only_alpha || src.data.iter().all(|p| p.r | p.g | p.b == 0) {
             let mut alpha: Vec<_> = src.data.iter().map(|p| p.a).collect();

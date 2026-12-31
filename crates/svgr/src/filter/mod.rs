@@ -531,7 +531,8 @@ fn apply_inner(
             }
         }?;
 
-        if subregion != region && subregion.contains(&region) {
+        let fills_region = result.width() == region.width() && result.height() == region.height();
+        if subregion != region && fills_region && subregion.contains(&region) {
             // Nothing in the allocated buffer needs clearing. Retain the
             // original primitive region for subsequent feTile/feOffset.
             result.region = subregion;
@@ -1321,6 +1322,7 @@ fn apply_to_canvas(input: Image, pixmap: &mut tiny_skia::Pixmap) -> Result<(), E
     // buffer. Move it instead of clearing and compositing an entire canvas.
     if input.width() == pixmap.width() && input.height() == pixmap.height() {
         *pixmap = input.take()?;
+        clear_transparent(pixmap);
         return Ok(());
     }
     pixmap.fill(tiny_skia::Color::TRANSPARENT);
