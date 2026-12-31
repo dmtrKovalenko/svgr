@@ -232,7 +232,7 @@ fn layer_bounds(
     let (bounds, visible) = if group.filters().is_empty() {
         (expand_layer_bbox(bbox)?, clip_bounds(group, transform))
     } else {
-        (filter_ibbox(bbox)?, None)
+        (filter_ibbox(bbox)?, filter_bounds(group, transform))
     };
     let Some(visible) = visible else {
         return Some(bounds);
@@ -282,6 +282,30 @@ fn is_pattern_layer(group: &usvgr::Group) -> bool {
         }
         _ => false,
     }
+}
+
+/// Some filters specify a canvas-sized region even for small inputs.
+fn filter_bounds(
+    group: &usvgr::Group,
+    transform: tiny_skia::Transform,
+) -> Option<tiny_skia::IntRect> {
+    let [filter] = group.filters() else {
+        return None;
+    };
+    // A descendant's filter can paint outside its stroke bounds.
+    if group
+        .children()
+        .iter()
+        .any(|n| matches!(n, usvgr::Node::Group(_)))
+    {
+        return None;
+    }
+    let (pad_x, pad_y) = crate::filter::padding(filter, transform)?;
+    let source = group
+        .stroke_bounding_box()
+        .to_non_zero_rect()?
+        .transform(transform)?;
+    expand_layer_bbox(source)?.make_outset(pad_x, pad_y)
 }
 
 /// Render a static group to a sub-pixmap and cache it

@@ -18,12 +18,28 @@ const STEPS: usize = 5;
 ///
 /// A negative or zero `sigma_x`/`sigma_y` will disable the blur along that axis.
 ///
-/// # Allocations
-///
-/// This method will allocate a copy of the `src` image as a back buffer.
-pub fn apply(sigma_x: f64, sigma_y: f64, mut src: ImageRefMut) {
+/// If the caller only needs alpha (e.g. a drop shadow), RGB is unspecified.
+pub fn apply(sigma_x: f64, sigma_y: f64, src: ImageRefMut, only_alpha: bool) {
     let boxes_horz = create_box_gauss(sigma_x as f32);
     let boxes_vert = create_box_gauss(sigma_y as f32);
+    if boxes_horz.iter().chain(&boxes_vert).all(|&n| n <= 127) {
+        let (width, height) = (src.width as usize, src.height as usize);
+        if only_alpha || src.data.iter().all(|p| p.r | p.g | p.b == 0) {
+            let mut alpha: Vec<_> = src.data.iter().map(|p| p.a).collect();
+            blur::<1>(width, height, &mut alpha, &boxes_horz, &boxes_vert);
+            for (p, a) in src.data.iter_mut().zip(alpha) {
+                p.a = a;
+            }
+        } else {
+            let rgba = bytemuck::cast_slice_mut(src.data);
+            blur::<4>(width, height, rgba, &boxes_horz, &boxes_vert);
+        }
+    } else {
+        blur_large(src, &boxes_horz, &boxes_vert);
+    }
+}
+
+fn blur_large(mut src: ImageRefMut, boxes_horz: &[i32; STEPS], boxes_vert: &[i32; STEPS]) {
     let mut backbuf = src.data.to_vec();
     let mut backbuf = ImageRefMut::new(src.width, src.height, &mut backbuf);
 
@@ -32,6 +48,188 @@ pub fn apply(sigma_x: f64, sigma_y: f64, mut src: ImageRefMut) {
         let radius_vert = ((box_size_vert - 1) / 2) as usize;
         box_blur_impl(radius_horz, radius_vert, &mut backbuf, &mut src);
     }
+}
+
+/// For odd window lengths up to 127, round(sum / n) by dividing
+/// sum + n/2. The fixed-point reciprocal rounds up by less than
+/// 1 / 2^(16 + shift); even at sum = n*255 the error is less than 1/n.
+/// The same half-integer gap makes the old f32 rounding exact.
+#[derive(Clone, Copy)]
+struct Window {
+    bias: u16,
+    scale: u16,
+    shift: u32,
+}
+impl Window {
+    fn new(n: u32) -> Self {
+        debug_assert!(n % 2 == 1 && n <= 127);
+        // Identity pass, including when only one axis needs a blur.
+        if n == 1 {
+            return Self {
+                bias: 1,
+                scale: u16::MAX,
+                shift: 0,
+            };
+        }
+        let shift = n.ilog2();
+        let scale = (1_u32 << (16 + shift)).div_ceil(n) as u16;
+        Self {
+            bias: (n / 2) as u16,
+            scale,
+            shift,
+        }
+    }
+    #[inline(always)]
+    fn avg(self, s: u16) -> u16 {
+        let hi = ((u32::from(s.wrapping_add(self.bias)) * u32::from(self.scale)) >> 16) as u16;
+        hi >> self.shift
+    }
+}
+
+/// Five paired vertical and horizontal passes. A row of prefix sums replaces
+/// the full intermediate image between the two axes. The hot loops have
+/// contiguous independent loads and stores and vectorize without intrinsics.
+fn blur<const C: usize>(
+    width: usize,
+    height: usize,
+    data: &mut [u8],
+    horz: &[i32; STEPS],
+    vert: &[i32; STEPS],
+) {
+    let row_len = width * C;
+    // Sparse alpha is common for drop shadows. Sample a few pixels before
+    // paying for per-row differences. This choice only affects speed.
+    let sparse = C == 1
+        && width >= 384
+        && data
+            .chunks_exact((data.len() / 64).max(1))
+            .filter(|chunk| matches!(chunk[0], 0 | 255))
+            .count()
+            >= 32;
+    let mut sums = vec![0_u16; row_len];
+    let mut prefix = vec![0_u16; row_len + *horz.iter().max().unwrap() as usize * C];
+    let zero = vec![0_u8; row_len];
+    // STEPS is odd, so the last pass writes back to data.
+    let mut buf = data.to_vec();
+    let mut src = &mut buf[..];
+    let mut dst = data;
+    for (&hx, &vy) in horz.iter().zip(vert) {
+        sums.fill(0);
+        let (rx, ry) = (hx as usize / 2, vy as usize / 2);
+        let (x, y) = (Window::new(hx as u32), Window::new(vy as u32));
+        let first = (1 + rx) * C;
+        prefix[..first].fill(0);
+        let row = |j: usize| &src[j * row_len..(j + 1) * row_len];
+        for j in 0..ry.min(height) {
+            for (sum, val) in sums.iter_mut().zip(row(j)) {
+                *sum += u16::from(*val);
+            }
+        }
+        let mut previous: Option<&[u8]> = None;
+        for (j, out) in dst.chunks_exact_mut(row_len).enumerate() {
+            let above = if j > ry { row(j - ry - 1) } else { &zero };
+            let below = if j + ry < height { row(j + ry) } else { &zero };
+            // Sliding the window by equal rows cannot change any of its
+            // sums. This is common inside silhouettes and solid regions.
+            if let Some(last) = previous.filter(|_| above == below) {
+                out.copy_from_slice(last);
+                previous = Some(out);
+                continue;
+            }
+
+            let mut update = |out: &mut [u8], left: usize, right: usize| {
+                let from = left.saturating_sub(rx * C);
+                let to = (right + rx * C).min(row_len);
+                let len = to - from;
+                // One vertical window for each channel of the row.
+                let values = &mut prefix[first..first + len];
+                for (((sum, val), lo), hi) in sums[from..to]
+                    .iter_mut()
+                    .zip(values.iter_mut())
+                    .zip(&above[from..to])
+                    .zip(&below[from..to])
+                {
+                    *sum = sum
+                        .wrapping_add(u16::from(*hi))
+                        .wrapping_sub(u16::from(*lo));
+                    *val = y.avg(*sum);
+                }
+                // Wrapping prefix sums fit in 16 bits because only their
+                // difference across one window is needed.
+                let mut total = [0u16; C];
+                for p in values.as_chunks_mut::<C>().0 {
+                    for c in 0..C {
+                        total[c] = total[c].wrapping_add(p[c]);
+                    }
+                    *p = total;
+                }
+                prefix[first + len..first + len + rx * C]
+                    .as_chunks_mut::<C>()
+                    .0
+                    .fill(total);
+                for ((out, start), end) in out
+                    .iter_mut()
+                    .zip(&prefix[left - from..])
+                    .zip(&prefix[hx as usize * C + left - from..])
+                {
+                    *out = x.avg(end.wrapping_sub(*start)) as u8;
+                }
+            };
+            if let Some(last) = previous.filter(|_| sparse) {
+                let mut drawn = 0;
+                changed_ranges(above, below, rx, |left, right| {
+                    out[drawn..left].copy_from_slice(&last[drawn..left]);
+                    update(&mut out[left..right], left, right);
+                    drawn = right;
+                });
+                out[drawn..].copy_from_slice(&last[drawn..]);
+            } else {
+                update(out, 0, row_len);
+            }
+            previous = Some(out);
+        }
+        std::mem::swap(&mut src, &mut dst);
+    }
+}
+
+/// A changed vertical sum affects only the outputs within one horizontal
+/// radius. To compute them, the caller reads up to two radii out from the
+/// change. Merge nearby spans so no input window is updated twice.
+#[inline]
+fn changed_ranges(above: &[u8], below: &[u8], radius: usize, mut update: impl FnMut(usize, usize)) {
+    const BLOCK: usize = 32;
+    let (a, tail_a) = above.as_chunks::<BLOCK>();
+    let (b, tail_b) = below.as_chunks::<BLOCK>();
+    let mut changes = a
+        .iter()
+        .zip(b)
+        .map(|(a, b)| a != b)
+        .chain([tail_a != tail_b])
+        .enumerate()
+        .filter_map(|(i, changed)| changed.then_some(i * BLOCK))
+        .peekable();
+    while let Some(start) = changes.next() {
+        let mut end = start + BLOCK;
+        // Two short prefix sums cost more than one slightly longer one.
+        while let Some(&next) = changes.peek() {
+            if next > end + 4 * radius + 2 * BLOCK {
+                break;
+            }
+            end = next + BLOCK;
+            changes.next();
+        }
+        update(
+            start.saturating_sub(radius),
+            (end + radius).min(above.len()),
+        );
+    }
+}
+
+/// The furthest pixel any of the successive box passes can reach.
+pub(super) fn radius(sigma: f32) -> Option<i32> {
+    create_box_gauss(sigma)
+        .into_iter()
+        .try_fold(0i32, |total, n| total.checked_add((n - 1) / 2))
 }
 
 #[inline(never)]
@@ -204,6 +402,82 @@ fn round(mut x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_short_window_averages_match_the_float_converter() {
+        for n in (1..=127).step_by(2) {
+            let window = Window::new(n);
+            let inv = 1.0 / n as f32;
+            for sum in 0..=(255 * n) as u16 {
+                assert_eq!(window.avg(sum), round(sum as f32 * inv) as u16);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_alpha_spans_match_full_width_blur() {
+        // Moving edges, an odd tail, and isolated changes near the center.
+        // Large radii merge the spans. Smaller radii leave gaps to copy.
+        let (w, h) = (809, 113);
+        let input: Vec<_> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let a = if x < y || x + y >= w {
+                    255
+                } else if x == (w + y) / 2 {
+                    137
+                } else {
+                    0
+                };
+                RGBA8::new(0, 0, 0, a)
+            })
+            .collect();
+        for (sx, sy) in [(0.0, 5.0), (3.0, 0.0), (12.0, 9.0), (60.0, 17.0)] {
+            let mut expected = input.clone();
+            blur_large(
+                ImageRefMut::new(w, h, &mut expected),
+                &create_box_gauss(sx as f32),
+                &create_box_gauss(sy as f32),
+            );
+            let mut actual = input.clone();
+            apply(sx, sy, ImageRefMut::new(w, h, &mut actual), true);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn short_windows_match_the_wide_sum_passes() {
+        for (w, h) in [(1, 1), (4, 17), (73, 9), (511, 143)] {
+            for (sx, sy) in [(0., 7.), (2.5, 0.), (5., 8.75), (80., 33.)] {
+                let input: Vec<_> = (0..w * h)
+                    .map(|i: u32| {
+                        // Equal rows inside the middle band, noisy rows outside.
+                        let row = i / w;
+                        let seed = if (h / 4..3 * h / 4).contains(&row) {
+                            i % w
+                        } else {
+                            i
+                        };
+                        let v = seed.wrapping_mul(0x9e37_79b1).rotate_right(3);
+                        let [r, g, b, a] = v.to_le_bytes();
+                        RGBA8::new(r, g, b, a)
+                    })
+                    .collect();
+                let mut expected = input.clone();
+                blur_large(
+                    ImageRefMut::new(w, h, &mut expected),
+                    &create_box_gauss(sx as f32),
+                    &create_box_gauss(sy as f32),
+                );
+                let mut rgba = input.clone();
+                apply(sx, sy, ImageRefMut::new(w, h, &mut rgba), false);
+                assert_eq!(rgba, expected);
+                let mut alpha = input;
+                apply(sx, sy, ImageRefMut::new(w, h, &mut alpha), true);
+                assert!(alpha.iter().zip(expected).all(|(a, e)| a.a == e.a));
+            }
+        }
+    }
 
     fn sub_u8(c1: u8, c2: u8) -> isize {
         c1 as isize - c2 as isize
