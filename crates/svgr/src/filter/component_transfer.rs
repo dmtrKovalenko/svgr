@@ -9,8 +9,8 @@ use usvgr::filter::{ComponentTransfer, TransferFunction};
 ///
 /// Input image pixels should have an **unpremultiplied alpha**.
 pub fn apply(fe: &ComponentTransfer, src: ImageRefMut) {
-    // Not worth a table for less pixels than it has entries.
-    if src.data.len() < 256 {
+    // A table has 256 entries per channel, it only pays off for more pixels than that.
+    if src.data.len() < 1024 {
         for pixel in src.data {
             if !is_dummy(fe.func_r()) {
                 pixel.r = transfer(fe.func_r(), pixel.r);

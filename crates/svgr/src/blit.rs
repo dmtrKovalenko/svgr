@@ -40,12 +40,14 @@ impl FastDrawPixmap for PixmapMut<'_> {
         // The operators of `feComposite` and the common modes of `feBlend`. Every formula
         // comes twice: for channels in 0..=1 and times 255 for channels in 0..=255.
         let opacity = paint.opacity;
+        let exact = has_exact_coordinates(self);
         match paint.blend_mode {
             // Vectorized for aarch64 only
             BlendMode::SourceOver if cfg!(target_arch = "aarch64") && opacity == 1.0 => {
                 for_each_row(self, x, y, src, source_over_row)
             }
             BlendMode::SourceOver => source_over(self, x, y, src, opacity),
+            _ if !exact => self.draw_pixmap(x, y, src, paint, transform, mask),
             BlendMode::SourceIn => blend(
                 self,
                 x,
@@ -374,40 +376,51 @@ fn blend(
     });
 }
 
+/// tiny-skia draws larger canvases in tiles, whose own coordinates round differently.
+fn has_exact_coordinates(canvas: &PixmapMut) -> bool {
+    const MAX_TILE: u32 = 8191;
+    canvas.width() <= MAX_TILE && canvas.height() <= MAX_TILE
+}
+
 /// Whether a path covers so little of the area around it that `fill_tiled`, which looks at
 /// every pixel of that area, is slower than tiny-skia, which only visits covered ones.
 fn is_sparse(path: &tiny_skia::Path) -> bool {
     use tiny_skia::PathSegment;
 
-    // The area of the polygons through all points, curves are close enough to that.
-    let (mut area, mut start, mut last) = (0.0f64, (0.0f64, 0.0f64), (0.0f64, 0.0f64));
-    let mut contour = 0.0f64;
-    let mut line_to = |p: tiny_skia::Point| {
-        let p = (p.x as f64, p.y as f64);
-        let cross = last.0 * p.1 - p.0 * last.1;
-        last = p;
-        cross
+    // The area of the polygon through all points of every contour, curves are close enough
+    // to that. An open contour is filled as if it was closed.
+    let cross = |a: tiny_skia::Point, b: tiny_skia::Point| {
+        a.x as f64 * b.y as f64 - b.x as f64 * a.y as f64
     };
+    let (mut largest, mut sum) = (0.0f64, 0.0f64);
+    let mut finish = |doubled: f64| {
+        let area = doubled.abs() / 2.0;
+        largest = largest.max(area);
+        sum += area;
+    };
+    let zero = tiny_skia::Point::zero();
+    let (mut start, mut last, mut doubled) = (zero, zero, 0.0);
     for segment in path.segments() {
-        match segment {
+        let points = match segment {
             PathSegment::MoveTo(p) => {
-                area += contour.abs();
-                contour = 0.0;
-                line_to(p);
-                start = (p.x as f64, p.y as f64);
+                finish(doubled + cross(last, start));
+                (start, last, doubled) = (p, p, 0.0);
+                continue;
             }
-            PathSegment::LineTo(p) => contour += line_to(p),
-            PathSegment::QuadTo(p1, p) => contour += line_to(p1) + line_to(p),
-            PathSegment::CubicTo(p1, p2, p) => {
-                contour += line_to(p1) + line_to(p2) + line_to(p);
-            }
-            PathSegment::Close => {
-                contour += line_to(tiny_skia::Point::from_xy(start.0 as f32, start.1 as f32));
-            }
+            PathSegment::LineTo(p) => [p, p, p],
+            PathSegment::QuadTo(p1, p) => [p1, p, p],
+            PathSegment::CubicTo(p1, p2, p) => [p1, p2, p],
+            PathSegment::Close => [start, start, start],
+        };
+        for p in points {
+            doubled += cross(last, p);
+            last = p;
         }
     }
-    area = (area + contour.abs()) / 2.0;
+    finish(doubled + cross(last, start));
 
+    // The other contours can be holes in the largest one.
+    let area = largest - (sum - largest);
     let bounds = path.bounds();
     area * 32.0 < bounds.width() as f64 * bounds.height() as f64
 }
@@ -427,10 +440,15 @@ pub(crate) fn fill_tiled(
     anti_alias: bool,
     transform: Transform,
 ) -> Option<()> {
+    // Far away tiles are not found with the same arithmetic
+    const MAX_OFFSET: f32 = 1e6;
+    if !has_exact_coordinates(dst) || inverse.tx.abs().max(inverse.ty.abs()) > MAX_OFFSET {
+        return None;
+    }
+
     let path = path.clone().transform(transform)?;
     let bounds = path.bounds();
     let range = |from: f32, to: f32, len: u32| {
-        // Compared as integers: a size over 2^24 can round up as `f32`.
         let from = (from.floor().max(0.0) as u32).min(len) as usize;
         let to = (to.ceil().max(0.0) as u32).min(len) as usize;
         (from < to).then_some(from..to)
@@ -444,6 +462,12 @@ pub(crate) fn fill_tiled(
     if columns.len() * rows.len() < canvas / 8 || is_sparse(&path) {
         return None;
     }
+    // tiny-skia adds the color of transparent pixels, the filter of an image makes some.
+    let invalid = |p: &[u8]| p[3] == 0 && p[..3] != [0; 3];
+    if tile.data().chunks_exact(4).any(invalid) {
+        return None;
+    }
+
     let mut mask = Mask::new(dst.width(), dst.height())?;
     mask.fill_path(&path, rule, anti_alias, Transform::identity());
 
@@ -793,14 +817,59 @@ mod tests {
 
     #[test]
     fn sparse_paths_are_left_to_tiny_skia() {
-        let mut builder = tiny_skia::PathBuilder::new();
-        builder.push_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, 2.0, 2.0).unwrap());
-        builder.push_rect(tiny_skia::Rect::from_xywh(98.0, 98.0, 2.0, 2.0).unwrap());
-        assert!(is_sparse(&builder.finish().unwrap()));
+        use tiny_skia::{PathBuilder, Rect};
+        let sparse = |build: &dyn Fn(&mut PathBuilder)| {
+            let mut builder = PathBuilder::new();
+            build(&mut builder);
+            is_sparse(&builder.finish().unwrap())
+        };
+        let rect = |l, t, r, b| Rect::from_ltrb(l, t, r, b).unwrap();
 
-        let mut builder = tiny_skia::PathBuilder::new();
-        builder.push_circle(50.0, 50.0, 40.0);
-        assert!(!is_sparse(&builder.finish().unwrap()));
+        assert!(sparse(&|b| {
+            b.push_rect(rect(0.0, 0.0, 2.0, 2.0));
+            b.push_rect(rect(98.0, 98.0, 100.0, 100.0));
+        }));
+        // An open line that is closed by going back
+        assert!(sparse(&|b| {
+            b.move_to(0.0, 20.0);
+            b.line_to(384.0, 216.0);
+        }));
+        // A thin frame, the second contour is a hole
+        assert!(sparse(&|b| {
+            b.push_rect(rect(0.0, 0.0, 400.0, 400.0));
+            b.push_rect(rect(1.0, 1.0, 399.0, 399.0));
+        }));
+
+        assert!(!sparse(&|b| b.push_circle(50.0, 50.0, 40.0)));
+        assert!(!sparse(&|b| b.push_rect(rect(10.0, 10.0, 20.0, 90.0))));
+        assert!(!sparse(&|b| {
+            b.move_to(0.0, 0.0);
+            b.line_to(90.0, 0.0);
+            b.line_to(90.0, 90.0);
+        }));
+    }
+
+    #[test]
+    fn tiles_with_other_arithmetic_are_left_to_tiny_skia() {
+        let fill = |width: u32, tile: [u8; 8], tx: f32| {
+            let mut dst = Pixmap::new(width, 1).unwrap();
+            let tile = PixmapRef::from_bytes(&tile, 2, 1).unwrap();
+            let rect = tiny_skia::Rect::from_xywh(0.0, 0.0, width as f32, 1.0).unwrap();
+            fill_tiled(
+                &mut dst.as_mut(),
+                tile,
+                Transform::from_translate(tx, 0.0),
+                &tiny_skia::PathBuilder::from_rect(rect),
+                tiny_skia::FillRule::Winding,
+                true,
+                Transform::identity(),
+            )
+        };
+        let valid = [255, 0, 0, 255, 0, 0, 255, 255];
+        assert!(fill(8191, valid, 0.5).is_some());
+        assert!(fill(8192, valid, 0.5).is_none());
+        assert!(fill(4, valid, 8589934592.0).is_none());
+        assert!(fill(4, [8, 0, 0, 0, 0, 0, 0, 255], 0.0).is_none());
     }
 
     #[test]
