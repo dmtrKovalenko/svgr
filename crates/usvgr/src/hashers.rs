@@ -178,7 +178,7 @@ macro_rules! impl_hash {
     };
 }
 
-pub(crate) use impl_hash;
+pub(crate) use {hash_fields, impl_hash};
 
 #[cfg(test)]
 mod tests {
