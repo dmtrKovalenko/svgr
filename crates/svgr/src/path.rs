@@ -64,6 +64,29 @@ pub fn fill_path(
                 render_pattern_pixmap(pattern, ctx, transform, cache, pixmap_pool)?;
 
             pattern_pixmap = patt_pix;
+
+            // tiny-skia reads a pattern that is not scaled pixel by pixel
+            let inverse = patt_ts.post_concat(transform).invert();
+            if let Some(inverse) = inverse.filter(|ts| ts.is_identity() || ts.is_translate()) {
+                let plain =
+                    blend_mode == tiny_skia::BlendMode::SourceOver && fill.opacity().get() == 1.0;
+                let tile = pattern_pixmap.as_ref();
+                let anti_alias = path.rendering_mode().use_shape_antialiasing();
+                if plain
+                    && crate::blit::fill_tiled(
+                        pixmap,
+                        tile,
+                        inverse,
+                        path.data(),
+                        rule,
+                        anti_alias,
+                        transform,
+                    )
+                    .is_some()
+                {
+                    return Some(());
+                }
+            }
             paint.shader = tiny_skia::Pattern::new(
                 pattern_pixmap.as_ref(),
                 tiny_skia::SpreadMode::Repeat,

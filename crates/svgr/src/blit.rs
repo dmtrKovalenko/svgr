@@ -374,6 +374,140 @@ fn blend(
     });
 }
 
+/// Whether a path covers so little of the area around it that `fill_tiled`, which looks at
+/// every pixel of that area, is slower than tiny-skia, which only visits covered ones.
+fn is_sparse(path: &tiny_skia::Path) -> bool {
+    use tiny_skia::PathSegment;
+
+    // The area of the polygons through all points, curves are close enough to that.
+    let (mut area, mut start, mut last) = (0.0f64, (0.0f64, 0.0f64), (0.0f64, 0.0f64));
+    let mut contour = 0.0f64;
+    let mut line_to = |p: tiny_skia::Point| {
+        let p = (p.x as f64, p.y as f64);
+        let cross = last.0 * p.1 - p.0 * last.1;
+        last = p;
+        cross
+    };
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(p) => {
+                area += contour.abs();
+                contour = 0.0;
+                line_to(p);
+                start = (p.x as f64, p.y as f64);
+            }
+            PathSegment::LineTo(p) => contour += line_to(p),
+            PathSegment::QuadTo(p1, p) => contour += line_to(p1) + line_to(p),
+            PathSegment::CubicTo(p1, p2, p) => {
+                contour += line_to(p1) + line_to(p2) + line_to(p);
+            }
+            PathSegment::Close => {
+                contour += line_to(tiny_skia::Point::from_xy(start.0 as f32, start.1 as f32));
+            }
+        }
+    }
+    area = (area + contour.abs()) / 2.0;
+
+    let bounds = path.bounds();
+    area * 32.0 < bounds.width() as f64 * bounds.height() as f64
+}
+
+/// Fills `path` with `tile` repeated in both directions, source-over. `inverse` maps
+/// canvas pixels to tile pixels and only moves them: every canvas pixel is one tile pixel,
+/// read like tiny-skia's pattern reads it. The result is the same as `fill_path` with that
+/// pattern, without its pipeline that gathers and blends every pixel in floating point.
+///
+/// `None` when this would not be faster, nothing is drawn then.
+pub(crate) fn fill_tiled(
+    dst: &mut PixmapMut,
+    tile: PixmapRef,
+    inverse: Transform,
+    path: &tiny_skia::Path,
+    rule: tiny_skia::FillRule,
+    anti_alias: bool,
+    transform: Transform,
+) -> Option<()> {
+    let path = path.clone().transform(transform)?;
+    let bounds = path.bounds();
+    let range = |from: f32, to: f32, len: u32| {
+        // Compared as integers: a size over 2^24 can round up as `f32`.
+        let from = (from.floor().max(0.0) as u32).min(len) as usize;
+        let to = (to.ceil().max(0.0) as u32).min(len) as usize;
+        (from < to).then_some(from..to)
+    };
+    let columns = range(bounds.left(), bounds.right(), dst.width())?;
+    let rows = range(bounds.top(), bounds.bottom(), dst.height())?;
+
+    // The coverage has the size of the canvas: the path rasterizer rounds curves
+    // differently at another origin. Clearing and reading it has to pay off.
+    let canvas = dst.width() as usize * dst.height() as usize;
+    if columns.len() * rows.len() < canvas / 8 || is_sparse(&path) {
+        return None;
+    }
+    let mut mask = Mask::new(dst.width(), dst.height())?;
+    mask.fill_path(&path, rule, anti_alias, Transform::identity());
+
+    // The arithmetic of the `repeat` and `gather` stages.
+    let tile_index = |canvas: usize, translate: f32, len: u32| -> usize {
+        let len = len as f32;
+        let position = (canvas as f32 + 0.5) + translate;
+        let position = position - (position * (1.0 / len)).floor() * len;
+        let last = f32::from_bits(len.to_bits() - 1);
+        position.max(0.0).min(last) as usize
+    };
+    let tile_columns: Vec<usize> = columns
+        .clone()
+        .map(|x| tile_index(x, inverse.tx, tile.width()) * 4)
+        .collect();
+
+    let tile_stride = tile.width() as usize * 4;
+    let width = dst.width() as usize;
+    let dst_data = dst.data_mut();
+    // A row of the tile as it is repeated on the canvas
+    let mut source = vec![0u8; columns.len() * 4];
+    let mut source_row = None;
+
+    for y in rows {
+        let tile_y = tile_index(y, inverse.ty, tile.height());
+        if source_row != Some(tile_y) {
+            source_row = Some(tile_y);
+            let tile_row = &tile.data()[tile_y * tile_stride..][..tile_stride];
+            for (s, x) in source.chunks_exact_mut(4).zip(&tile_columns) {
+                s.copy_from_slice(&tile_row[*x..*x + 4]);
+            }
+        }
+
+        let coverage = &mask.data()[y * width..][columns.clone()];
+        let dst_row = &mut dst_data[(y * width + columns.start) * 4..][..source.len()];
+        // Runs that are covered completely are blended in integers.
+        let mut x = 0;
+        while x < coverage.len() {
+            let start = x;
+            match coverage[x] {
+                255 => {
+                    x += coverage[x..].iter().take_while(|c| **c == 255).count();
+                    let run = start * 4..x * 4;
+                    source_over_row(&source[run.clone()], &mut dst_row[run]);
+                }
+                0 => x += coverage[x..].iter().take_while(|c| **c == 0).count(),
+                c => {
+                    x += 1;
+                    let c = c as f32 * (1.0 / 255.0);
+                    let s = &source[start * 4..x * 4];
+                    let d = &mut dst_row[start * 4..x * 4];
+                    let inv_alpha = 1.0 - UNIT[s[3] as usize] * c;
+                    for channel in 0..4 {
+                        let s = UNIT[s[channel] as usize] * c;
+                        d[channel] = unit_to_u8(UNIT[d[channel] as usize] * inv_alpha + s);
+                    }
+                }
+            }
+        }
+    }
+
+    Some(())
+}
+
 /// Source-over of `src` placed at the fractional position (`x`, `y`) with bilinear
 /// filtering. The offset is the same for every pixel, so are the four filter weights.
 pub(crate) fn source_over_translated(
@@ -599,6 +733,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tiled_fill_matches_tiny_skia_exactly() {
+        let mut seed = 0x7157_ED00;
+        let tile = random_premultiplied(13, 9, &mut seed);
+        let mut builder = tiny_skia::PathBuilder::new();
+        builder.push_circle(40.0, 30.0, 26.5);
+        builder.push_rect(tiny_skia::Rect::from_xywh(2.25, 3.5, 30.0, 20.0).unwrap());
+        let path = builder.finish().unwrap();
+
+        for (pattern_ts, transform) in [
+            (Transform::identity(), Transform::identity()),
+            (Transform::from_translate(5.0, -3.0), Transform::identity()),
+            (
+                Transform::from_translate(0.25, 7.5),
+                Transform::from_translate(11.0, 4.0),
+            ),
+            (
+                Transform::from_scale(0.5, 0.5),
+                Transform::from_scale(2.0, 2.0),
+            ),
+        ] {
+            let dst = random_premultiplied(96, 80, &mut seed);
+
+            let mut expected = dst.clone();
+            let mut paint = tiny_skia::Paint::default();
+            paint.shader = tiny_skia::Pattern::new(
+                tile.as_ref(),
+                tiny_skia::SpreadMode::Repeat,
+                tiny_skia::FilterQuality::Bicubic,
+                1.0,
+                pattern_ts,
+            );
+            let rule = tiny_skia::FillRule::Winding;
+            expected.fill_path(&path, &paint, rule, transform, None);
+
+            let inverse = pattern_ts.post_concat(transform).invert().unwrap();
+            assert!(inverse.is_identity() || inverse.is_translate());
+            let mut actual = dst.clone();
+            fill_tiled(
+                &mut actual.as_mut(),
+                tile.as_ref(),
+                inverse,
+                &path,
+                rule,
+                true,
+                transform,
+            )
+            .unwrap();
+
+            assert!(
+                expected.data() == actual.data(),
+                "{pattern_ts:?} {transform:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_paths_are_left_to_tiny_skia() {
+        let mut builder = tiny_skia::PathBuilder::new();
+        builder.push_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, 2.0, 2.0).unwrap());
+        builder.push_rect(tiny_skia::Rect::from_xywh(98.0, 98.0, 2.0, 2.0).unwrap());
+        assert!(is_sparse(&builder.finish().unwrap()));
+
+        let mut builder = tiny_skia::PathBuilder::new();
+        builder.push_circle(50.0, 50.0, 40.0);
+        assert!(!is_sparse(&builder.finish().unwrap()));
     }
 
     #[test]
