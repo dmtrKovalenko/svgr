@@ -52,7 +52,7 @@ pub(super) fn blurred_alpha(
 ) -> Option<Vec<u8>> {
     let horz = create_box_gauss(sigma_x as f32);
     let vert = create_box_gauss(sigma_y as f32);
-    if horz.iter().chain(&vert).any(|&n| n > 127) {
+    if !horz.iter().chain(&vert).all(|n| (1..=127).contains(n)) {
         return None;
     }
     let mut alpha: Vec<_> = src.pixels().iter().map(|p| p.alpha()).collect();
