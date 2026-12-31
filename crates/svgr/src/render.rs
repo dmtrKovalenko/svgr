@@ -237,6 +237,10 @@ fn layer_bounds(
     let Some(visible) = visible else {
         return Some(bounds);
     };
+    // tiny-skia draws in tiles above this size, which rounds edges differently.
+    if bounds.width().max(bounds.height()) > 8191 {
+        return Some(bounds);
+    }
     // Moving the sampling origin changes subpixel rounding, even for the
     // curved edge of a clip over a tiled pattern. Only trim right and bottom.
     let tight = bounds.intersect(&visible)?;
@@ -249,7 +253,7 @@ fn clip_bounds(
 ) -> Option<tiny_skia::IntRect> {
     let clip = group.clip_path()?;
     // Cutting into a path or mask can change how curves are subdivided.
-    if group.mask().is_some() || transform.has_skew() {
+    if group.mask().is_some() || clip.clip_path().is_some() || transform.has_skew() {
         return None;
     }
     // The cache tells embedded SVGs apart by the size of the layer.
@@ -306,30 +310,77 @@ fn is_pattern_layer(group: &usvgr::Group) -> bool {
     }
 }
 
-/// A group can have a filter of its own, an embedded SVG can draw outside of its view box,
-/// and the stroke bounding box does not include the caps of dashes.
-fn stays_in_stroke_bounds(node: &usvgr::Node) -> bool {
-    fn has_dashes(group: &usvgr::Group) -> bool {
-        group.children().iter().any(|node| match node {
-            usvgr::Node::Path(path) => is_dashed(path),
-            usvgr::Node::FastShape(shape) => is_dashed(shape.path()),
-            usvgr::Node::Group(group) => has_dashes(group),
-            _ => false,
-        })
+/// The area that has to stay in a cropped layer to draw `group` like in a larger one: with
+/// the control points of curves, as tiny-skia subdivides a path that does not fit the
+/// canvas differently. `None` for content that can draw outside of its bounding box.
+fn uncut_bounds(group: &usvgr::Group, transform: tiny_skia::Transform) -> Option<tiny_skia::Rect> {
+    let mut bounds: Option<tiny_skia::Rect> = None;
+    for node in group.children() {
+        let (rect, transform) = match node {
+            usvgr::Node::Path(path) => (path_bounds(path)?, transform),
+            usvgr::Node::FastShape(shape) => (path_bounds(shape.path())?, transform),
+            // The glyphs. Other groups can have filters of their own.
+            usvgr::Node::Text(text) => {
+                let glyphs = text.flattened();
+                let transform = transform.pre_concat(glyphs.transform());
+                (
+                    glyph_bounds(glyphs, transform)?,
+                    tiny_skia::Transform::identity(),
+                )
+            }
+            // A sliced image is larger than its view box, and an embedded SVG can be.
+            usvgr::Node::Image(image)
+                if matches!(image.kind(), usvgr::ImageKind::DATA(_))
+                    && !image.view_box().aspect.slice =>
+            {
+                (image.view_box().rect.to_rect(), transform)
+            }
+            usvgr::Node::Image(_) | usvgr::Node::Group(_) => return None,
+        };
+        bounds = join(bounds, rect.transform(transform)?);
     }
-    fn is_dashed(path: &usvgr::Path) -> bool {
-        path.stroke().is_some_and(|s| s.dasharray().is_some())
+    bounds
+}
+
+fn glyph_bounds(group: &usvgr::Group, transform: tiny_skia::Transform) -> Option<tiny_skia::Rect> {
+    let mut bounds: Option<tiny_skia::Rect> = None;
+    for node in group.children() {
+        let rect = match node {
+            usvgr::Node::Path(path) => path_bounds(path)?.transform(transform)?,
+            usvgr::Node::Group(group) if !group.should_isolate() => {
+                glyph_bounds(group, transform.pre_concat(group.transform()))?
+            }
+            _ => return None,
+        };
+        bounds = join(bounds, rect);
     }
-    match node {
-        usvgr::Node::Group(_) => false,
-        usvgr::Node::Path(path) => !is_dashed(path),
-        usvgr::Node::FastShape(shape) => !is_dashed(shape.path()),
-        // A sliced image is larger than its view box. Cutting it changes its edges.
-        usvgr::Node::Image(image) => {
-            matches!(image.kind(), usvgr::ImageKind::DATA(_)) && !image.view_box().aspect.slice
-        }
-        usvgr::Node::Text(text) => !has_dashes(text.flattened()),
+    bounds
+}
+
+/// `None` for dashes, the stroke bounding box does not include their caps.
+fn path_bounds(path: &usvgr::Path) -> Option<tiny_skia::Rect> {
+    let bounds = path.data().bounds();
+    let Some(stroke) = path.stroke() else {
+        return Some(bounds);
+    };
+    if stroke.dasharray().is_some() {
+        return None;
     }
+    // The outline of a curve has control points outside of the stroke.
+    let reach = stroke.width().get() * 2.0;
+    join(bounds.outset(reach, reach), path.stroke_bounding_box())
+}
+
+fn join(a: Option<tiny_skia::Rect>, b: tiny_skia::Rect) -> Option<tiny_skia::Rect> {
+    let Some(a) = a else {
+        return Some(b);
+    };
+    tiny_skia::Rect::from_ltrb(
+        a.left().min(b.left()),
+        a.top().min(b.top()),
+        a.right().max(b.right()),
+        a.bottom().max(b.bottom()),
+    )
 }
 
 /// Some filters specify a canvas-sized region even for small inputs.
@@ -340,14 +391,12 @@ fn filter_bounds(
     let [filter] = group.filters() else {
         return None;
     };
-    if !group.children().iter().all(stays_in_stroke_bounds) {
+    // They are applied to the filtered layer and can have curves too.
+    if group.clip_path().is_some() || group.mask().is_some() {
         return None;
     }
     let (pad_x, pad_y) = crate::filter::padding(filter, transform)?;
-    let source = group
-        .stroke_bounding_box()
-        .to_non_zero_rect()?
-        .transform(transform)?;
+    let source = uncut_bounds(group, transform)?.to_non_zero_rect()?;
     expand_layer_bbox(source)?.make_outset(pad_x, pad_y)
 }
 
