@@ -967,11 +967,14 @@ fn flatten_nested_svg_tree<'a>(
     nodes: &'a [Option<super::NestedNodeData<'a>>],
 ) {
     // Large flat illustrations otherwise repeatedly reallocate both
-    // arrays. Reserve for siblings together, including absent nodes.
+    // arrays. Reserve for siblings together.
     if nodes.len() >= 32 {
-        doc.nodes.reserve(nodes.len());
-        doc.attrs
-            .reserve(nodes.iter().flatten().map(|n| n.attrs.len()).sum());
+        let (count, attrs) = nodes
+            .iter()
+            .flatten()
+            .fold((0, 0), |(n, attrs), node| (n + 1, attrs + node.attrs.len()));
+        doc.nodes.reserve(count);
+        doc.attrs.reserve(attrs);
     }
     for node in nodes.iter().flatten() {
         match &node.kind {

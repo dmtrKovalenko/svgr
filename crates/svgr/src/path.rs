@@ -85,6 +85,29 @@ pub fn fill_path(
                 render_pattern_pixmap(pattern, ctx, transform, cache, pixmap_pool)?;
 
             pattern_pixmap = patt_pix;
+
+            // tiny-skia reads a pattern that is not scaled pixel by pixel
+            let inverse = patt_ts.post_concat(transform).invert();
+            if let Some(inverse) = inverse.filter(|ts| ts.is_identity() || ts.is_translate()) {
+                let plain =
+                    blend_mode == tiny_skia::BlendMode::SourceOver && fill.opacity().get() == 1.0;
+                let tile = pattern_pixmap.as_ref();
+                let anti_alias = path.rendering_mode().use_shape_antialiasing();
+                if plain
+                    && crate::blit::fill_tiled(
+                        pixmap,
+                        tile,
+                        inverse,
+                        path.data(),
+                        rule,
+                        anti_alias,
+                        transform,
+                    )
+                    .is_some()
+                {
+                    return Some(());
+                }
+            }
             paint.shader = tiny_skia::Pattern::new(
                 pattern_pixmap.as_ref(),
                 tiny_skia::SpreadMode::Repeat,
@@ -180,7 +203,13 @@ fn cached_background(
     }
     let (key, stops) = match fill.paint() {
         usvgr::Paint::LinearGradient(g) => ((Some(g), None), g.stops()),
-        usvgr::Paint::RadialGradient(g) => ((None, Some(g)), g.stops()),
+        // Outside of its cone a gradient with the focal circle not inside of the end
+        // circle is transparent.
+        usvgr::Paint::RadialGradient(g)
+            if (g.fx() - g.cx()).hypot(g.fy() - g.cy()) + g.fr().get() < g.r().get() =>
+        {
+            ((None, Some(g)), g.stops())
+        }
         _ => return None,
     };
     if stops.iter().any(|s| s.opacity() != usvgr::Opacity::ONE)
@@ -212,7 +241,9 @@ fn cached_background(
             .all(|p| p.alpha() == 255)
             .then_some(layer)
     })?;
-    pixmap.data_mut().copy_from_slice(background.data());
+    // The slice of a borrowed pixmap can be longer than its pixels.
+    let pixels = background.data();
+    pixmap.data_mut()[..pixels.len()].copy_from_slice(pixels);
     Some(())
 }
 

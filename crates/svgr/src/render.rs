@@ -252,14 +252,36 @@ fn clip_bounds(
     if group.mask().is_some() || transform.has_skew() {
         return None;
     }
-    if !matches!(group.children(), [usvgr::Node::Image(_)])
-        && (transform.has_scale() || !is_pattern_layer(group))
-    {
+    // The cache tells embedded SVGs apart by the size of the layer.
+    let is_raster = matches!(
+        group.children(),
+        [usvgr::Node::Image(image)] if matches!(image.kind(), usvgr::ImageKind::DATA(_))
+    );
+    if !is_raster && (transform.has_scale() || !is_pattern_layer(group)) {
         return None;
     }
     // Synthetic viewport clips can lack object bounds. Their placeholder
     // layer bounds are 1x1, so use only a nonempty stroke bounding box.
-    let bounds = clip.root().stroke_bounding_box().to_non_zero_rect()?;
+    clip.root().stroke_bounding_box().to_non_zero_rect()?;
+    // A path that does not fit the canvas is subdivided differently. Its control points
+    // count, and they can be outside of the bounding box.
+    let mut bounds: Option<tiny_skia::Rect> = None;
+    for child in clip.root().children() {
+        let usvgr::Node::Path(path) = child else {
+            return None;
+        };
+        let path = path.data().bounds();
+        bounds = Some(match bounds {
+            Some(b) => tiny_skia::Rect::from_ltrb(
+                b.left().min(path.left()),
+                b.top().min(path.top()),
+                b.right().max(path.right()),
+                b.bottom().max(path.bottom()),
+            )?,
+            None => path,
+        });
+    }
+    let bounds = bounds?.to_non_zero_rect()?;
     expand_layer_bbox(bounds.transform(transform.pre_concat(clip.transform()))?)
 }
 
