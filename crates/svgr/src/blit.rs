@@ -386,21 +386,21 @@ fn has_exact_coordinates(canvas: &PixmapMut) -> bool {
 fn is_axis_aligned_rect(path: &tiny_skia::Path) -> bool {
     use tiny_skia::PathSegment;
 
-    let mut corners = Vec::with_capacity(5);
-    for (i, segment) in path.segments().enumerate() {
+    let mut corners = [tiny_skia::Point::zero(); 5];
+    let mut len = 0;
+    for segment in path.segments() {
         match segment {
-            PathSegment::MoveTo(p) if i == 0 => corners.push(p),
-            PathSegment::LineTo(p) if corners.len() < 5 => corners.push(p),
-            PathSegment::Close if corners.len() >= 4 => {}
+            PathSegment::MoveTo(p) if len == 0 => corners[0] = p,
+            PathSegment::LineTo(p) if len < 5 => corners[len] = p,
+            PathSegment::Close if len >= 4 => continue,
             _ => return false,
         }
+        len += 1;
     }
-    if corners.len() == 5 && corners[4] == corners[0] {
-        corners.pop();
-    }
-    let [a, b, c, d] = corners[..] else {
+    let [a, b, c, d, end] = corners;
+    if len < 4 || (len == 5 && end != a) {
         return false;
-    };
+    }
     (a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y)
         || (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x)
 }
@@ -427,10 +427,10 @@ pub(crate) fn fill_tiled(
         return None;
     }
 
-    let path = path.clone().transform(transform)?;
-    if !is_axis_aligned_rect(&path) {
+    if transform.has_skew() || !is_axis_aligned_rect(path) {
         return None;
     }
+    let path = path.clone().transform(transform)?;
     let bounds = path.bounds();
     let range = |from: f32, to: f32, len: u32| {
         let from = (from.floor().max(0.0) as u32).min(len) as usize;
