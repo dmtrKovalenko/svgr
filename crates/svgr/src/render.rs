@@ -146,6 +146,11 @@ fn render_group(
     cache: &mut crate::cache::SvgrCache,
     pixmap_pool: &crate::cache::PixmapPool,
 ) -> Option<()> {
+    // Opacity is applied after the group's filters and mask. A completely
+    // transparent animation layer needs neither pixels nor a cache entry.
+    if group.opacity().get() == 0.0 {
+        return Some(());
+    }
     let final_transform = transform.pre_concat(group.transform());
 
     // Check if this is a static group that can benefit from caching
@@ -194,6 +199,105 @@ fn expand_layer_bbox(bbox: tiny_skia::NonZeroRect) -> Option<tiny_skia::IntRect>
     )
 }
 
+/// An isolated layer is invisible outside its clip. Bound the temporary
+/// canvas by the clip *before* drawing large backgrounds and making a mask.
+/// Filters run before the clip and may need pixels outside of it.
+fn layer_bounds(
+    group: &usvgr::Group,
+    transform: tiny_skia::Transform,
+) -> Option<tiny_skia::IntRect> {
+    let bbox = group.layer_bounding_box().transform(transform)?;
+    let (bounds, visible) = if group.filters().is_empty() {
+        (expand_layer_bbox(bbox)?, clip_bounds(group, transform))
+    } else {
+        (filter_ibbox(bbox)?, None)
+    };
+    let Some(visible) = visible else {
+        return Some(bounds);
+    };
+    // tiny-skia draws in tiles above this size, which rounds edges differently.
+    if bounds.width().max(bounds.height()) > 8191 || !is_precise(transform) {
+        return Some(bounds);
+    }
+    // Moving the sampling origin changes subpixel rounding, even for the
+    // curved edge of a clip over a tiled pattern. Only trim right and bottom.
+    let tight = bounds.intersect(&visible)?;
+    tiny_skia::IntRect::from_ltrb(bounds.left(), bounds.top(), tight.right(), tight.bottom())
+}
+
+/// `f32` cannot hold the subpixel position of a large offset, so content can be drawn
+/// pixels away from where its bounds are.
+fn is_precise(transform: tiny_skia::Transform) -> bool {
+    transform.tx.abs().max(transform.ty.abs()) < 65536.0
+}
+
+fn clip_bounds(
+    group: &usvgr::Group,
+    transform: tiny_skia::Transform,
+) -> Option<tiny_skia::IntRect> {
+    let clip = group.clip_path()?;
+    // Cutting into a path or mask can change how curves are subdivided.
+    if group.mask().is_some() || clip.clip_path().is_some() || transform.has_skew() {
+        return None;
+    }
+    // The cache tells embedded SVGs apart by the size of the layer.
+    let is_raster = matches!(
+        group.children(),
+        [usvgr::Node::Image(image)] if matches!(image.kind(), usvgr::ImageKind::DATA(_))
+    );
+    if !is_raster && (transform.has_scale() || !is_pattern_layer(group)) {
+        return None;
+    }
+    // Synthetic viewport clips can lack object bounds. Their placeholder
+    // layer bounds are 1x1, so use only a nonempty stroke bounding box.
+    clip.root().stroke_bounding_box().to_non_zero_rect()?;
+    // A path that does not fit the canvas is subdivided differently. Its control points
+    // count, and they can be outside of the bounding box.
+    let mut bounds: Option<tiny_skia::Rect> = None;
+    for child in clip.root().children() {
+        let usvgr::Node::Path(path) = child else {
+            return None;
+        };
+        let path = path.data().bounds();
+        bounds = Some(match bounds {
+            Some(b) => tiny_skia::Rect::from_ltrb(
+                b.left().min(path.left()),
+                b.top().min(path.top()),
+                b.right().max(path.right()),
+                b.bottom().max(path.bottom()),
+            )?,
+            None => path,
+        });
+    }
+    let bounds = bounds?.to_non_zero_rect()?;
+    let transform = transform.pre_concat(clip.transform());
+    if !is_precise(transform) {
+        return None;
+    }
+    expand_layer_bbox(bounds.transform(transform)?)
+}
+
+// A tiled background can cover many times the canvas behind a small clip.
+fn is_pattern_layer(group: &usvgr::Group) -> bool {
+    match group.children() {
+        [usvgr::Node::Path(path)] => {
+            path.stroke().is_none()
+                && crate::geom::as_rect(path.data()).is_some()
+                && path.fill().is_some_and(|fill| {
+                    matches!(fill.paint(), usvgr::Paint::Pattern(p) if p.transform().is_identity())
+                })
+        }
+        [usvgr::Node::Group(child)]
+            if !child.should_isolate()
+                && !child.transform().has_scale()
+                && !child.transform().has_skew() =>
+        {
+            is_pattern_layer(child)
+        }
+        _ => false,
+    }
+}
+
 /// Render a static group to a sub-pixmap and cache it
 fn render_and_cache_static_group(
     group: &usvgr::Group,
@@ -212,13 +316,7 @@ fn render_and_cache_static_group(
     // approach (render at canvas scale, draw back at integer position with
     // identity transform) eliminates both artifacts.
     let final_transform = parent_transform.pre_concat(group.transform());
-    let final_bbox = group.layer_bounding_box().transform(final_transform)?;
-
-    let final_ibbox = if group.filters().is_empty() {
-        expand_layer_bbox(final_bbox)?
-    } else {
-        filter_ibbox(final_bbox)?
-    };
+    let final_ibbox = layer_bounds(group, final_transform)?;
     let final_ibbox = crate::geom::fit_to_rect(final_ibbox, ctx.max_bbox)?;
 
     // Allocate sub-pixmap sized to the canvas-space bounding box.
@@ -274,16 +372,7 @@ fn draw_cached_static_group(
     // Recompute the canvas-space bounding box exactly as it was at render time
     // so we know where to place the cached sub-pixmap.
     let final_transform = parent_transform.pre_concat(group.transform());
-    let Some(final_bbox) = group.layer_bounding_box().transform(final_transform) else {
-        return;
-    };
-
-    let final_ibbox = if group.filters().is_empty() {
-        expand_layer_bbox(final_bbox)
-    } else {
-        filter_ibbox(final_bbox)
-    };
-    let Some(final_ibbox) = final_ibbox else {
+    let Some(final_ibbox) = layer_bounds(group, final_transform) else {
         return;
     };
     let Some(final_ibbox) = crate::geom::fit_to_rect(final_ibbox, ctx.max_bbox) else {
@@ -319,12 +408,7 @@ fn render_isolated_group(
 ) -> Option<()> {
     // For LRU cache, we include transform in the key since we're caching at final transform
     let final_transform = parent_transform.pre_concat(group.transform());
-    let final_bbox = group.layer_bounding_box().transform(final_transform)?;
-    let final_ibbox = if group.filters().is_empty() {
-        expand_layer_bbox(final_bbox)?
-    } else {
-        filter_ibbox(final_bbox)?
-    };
+    let final_ibbox = layer_bounds(group, final_transform)?;
     let unclipped_ibbox = final_ibbox;
     let final_ibbox = crate::geom::fit_to_rect(final_ibbox, ctx.max_bbox)?;
 
@@ -569,6 +653,37 @@ pub(crate) fn convert_blend_mode(mode: usvgr::BlendMode) -> tiny_skia::BlendMode
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cropping_a_tiled_layer_preserves_the_origin_of_its_clip() {
+        // Translating the circle into a tighter layer changes the coverage
+        // of four pixels at its edge.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="113" height="83">
+            <clipPath id="c"><circle cx="34.173824" cy="17" r="25"/></clipPath>
+            <pattern id="p" patternUnits="userSpaceOnUse" width="12" height="9">
+                <circle r="7" cx="3" cy="5"/>
+            </pattern>
+            <g transform="translate(34.173824,17)" clip-path="url(#c)">
+                <rect x="-130" y="-90" width="270" height="225" fill="url(#p)"/>
+            </g>
+        </svg>"#;
+        let tree = usvgr::Tree::from_str(
+            svg,
+            &usvgr::Options::default(),
+            #[cfg(feature = "text")]
+            &usvgr::fontdb::Database::new(),
+        )
+        .unwrap();
+        let [usvgr::Node::Group(group)] = tree.root().children() else {
+            panic!("missing layer")
+        };
+        let ts = group.transform();
+        let full =
+            super::expand_layer_bbox(group.layer_bounding_box().transform(ts).unwrap()).unwrap();
+        let cropped = super::layer_bounds(group, ts).unwrap();
+        assert_eq!((cropped.left(), cropped.top()), (full.left(), full.top()));
+        assert!(cropped.right() < full.right() && cropped.bottom() < full.bottom());
+    }
+
     #[test]
     fn max_filter_bbox_is_clamped() {
         let bbox = super::max_filter_bbox(u32::MAX, u32::MAX);
