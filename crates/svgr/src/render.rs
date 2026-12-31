@@ -237,6 +237,10 @@ fn layer_bounds(
     let Some(visible) = visible else {
         return Some(bounds);
     };
+    // tiny-skia draws in tiles above this size, which rounds edges differently.
+    if bounds.width().max(bounds.height()) > 8191 {
+        return Some(bounds);
+    }
     // Moving the sampling origin changes subpixel rounding, even for the
     // curved edge of a clip over a tiled pattern. Only trim right and bottom.
     let tight = bounds.intersect(&visible)?;
@@ -249,7 +253,7 @@ fn clip_bounds(
 ) -> Option<tiny_skia::IntRect> {
     let clip = group.clip_path()?;
     // Cutting into a path or mask can change how curves are subdivided.
-    if group.mask().is_some() || transform.has_skew() {
+    if group.mask().is_some() || clip.clip_path().is_some() || transform.has_skew() {
         return None;
     }
     // The cache tells embedded SVGs apart by the size of the layer.
