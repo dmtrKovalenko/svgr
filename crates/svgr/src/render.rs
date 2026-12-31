@@ -238,13 +238,19 @@ fn layer_bounds(
         return Some(bounds);
     };
     // tiny-skia draws in tiles above this size, which rounds edges differently.
-    if bounds.width().max(bounds.height()) > 8191 {
+    if bounds.width().max(bounds.height()) > 8191 || !is_precise(transform) {
         return Some(bounds);
     }
     // Moving the sampling origin changes subpixel rounding, even for the
     // curved edge of a clip over a tiled pattern. Only trim right and bottom.
     let tight = bounds.intersect(&visible)?;
     tiny_skia::IntRect::from_ltrb(bounds.left(), bounds.top(), tight.right(), tight.bottom())
+}
+
+/// `f32` cannot hold the subpixel position of a large offset, so content can be drawn
+/// pixels away from where its bounds are.
+fn is_precise(transform: tiny_skia::Transform) -> bool {
+    transform.tx.abs().max(transform.ty.abs()) < 65536.0
 }
 
 fn clip_bounds(
@@ -286,7 +292,11 @@ fn clip_bounds(
         });
     }
     let bounds = bounds?.to_non_zero_rect()?;
-    expand_layer_bbox(bounds.transform(transform.pre_concat(clip.transform()))?)
+    let transform = transform.pre_concat(clip.transform());
+    if !is_precise(transform) {
+        return None;
+    }
+    expand_layer_bbox(bounds.transform(transform)?)
 }
 
 // A tiled background can cover many times the canvas behind a small clip.
@@ -343,6 +353,9 @@ fn uncut_bounds(group: &usvgr::Group, transform: tiny_skia::Transform) -> Option
 }
 
 fn glyph_bounds(group: &usvgr::Group, transform: tiny_skia::Transform) -> Option<tiny_skia::Rect> {
+    if !is_precise(transform) {
+        return None;
+    }
     let mut bounds: Option<tiny_skia::Rect> = None;
     for node in group.children() {
         let rect = match node {
@@ -366,8 +379,9 @@ fn path_bounds(path: &usvgr::Path) -> Option<tiny_skia::Rect> {
     if stroke.dasharray().is_some() {
         return None;
     }
-    // The outline of a curve has control points outside of the stroke.
-    let reach = stroke.width().get() * 2.0;
+    // The outline of a curve has control points outside of the stroke. The bounding box is
+    // of an unscaled path, which can lack the miters of short segments.
+    let reach = stroke.width().get() * (stroke.miterlimit().get() / 2.0).max(2.0);
     join(bounds.outset(reach, reach), path.stroke_bounding_box())
 }
 
@@ -798,7 +812,8 @@ mod tests {
             &usvgr::fontdb::Database::new(),
         )
         .unwrap();
-        let mut pixmap = tiny_skia::Pixmap::new(120, 120).unwrap();
+        let size = tree.size().to_int_size();
+        let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
         let ctx = crate::Context::new_from_pixmap(&pixmap);
         crate::render(
             &tree,
@@ -839,6 +854,34 @@ mod tests {
         );
         assert_eq!(pixmap.pixel(5, 5).unwrap().alpha(), 255);
         assert_eq!(pixmap.pixel(20, 5).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn a_filter_keeps_the_miter_of_a_short_segment() {
+        let pixmap = render(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256">
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1" height="1">
+                <feOffset/>
+            </filter>
+            <path transform="scale(256)" filter="url(#f)" d="M.125 .5 H.5 L.49995 .50001"
+                fill="none" stroke="red" stroke-width=".0625" stroke-miterlimit="16"/>
+        </svg>"##,
+        );
+        assert_eq!(pixmap.pixel(170, 122).unwrap().alpha(), 255);
+    }
+
+    #[test]
+    fn a_filter_keeps_content_with_a_large_offset() {
+        let pixmap = render(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="69" height="48">
+            <filter id="f" filterUnits="userSpaceOnUse" x="268435200" y="24" width="384" height="16">
+                <feOffset/>
+            </filter>
+            <rect transform="translate(-268435456 0)" x="268435456" y="24" width="32" height="16"
+                filter="url(#f)"/>
+        </svg>"##,
+        );
+        assert_eq!(pixmap.pixel(36, 30).unwrap().alpha(), 255);
     }
 
     #[test]
