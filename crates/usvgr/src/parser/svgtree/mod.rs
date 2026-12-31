@@ -351,7 +351,16 @@ pub(crate) enum NodeKind {
     Text(String),
 }
 
+// A conservative presence test for the attributes on the path to a node.
+// Collisions just fall through to the ordinary attribute lookup.
+const fn attr_bit(aid: AId) -> u64 {
+    // Mix in the high bits. In particular Fill and Stroke are 128 apart.
+    let i = aid as u16;
+    1 << ((i ^ (i >> 6)) & 63)
+}
+
 struct NodeData {
+    inherited_bits: u64,
     parent: Option<NodeId>,
     next_sibling: Option<NodeId>,
     children: Option<(NodeId, NodeId)>,
@@ -645,6 +654,10 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
 
         const AIDS: [AId; 2] = [AId::FontVariationSettings, AId::FontOpticalSizing];
 
+        if self.d.inherited_bits & (attr_bit(AIDS[0]) | attr_bit(AIDS[1])) == 0 {
+            return hash;
+        }
+
         let mut found: [Option<&str>; 2] = [None, None];
         for n in self.ancestors() {
             for (aid, value) in AIDS.iter().zip(found.iter_mut()) {
@@ -775,7 +788,10 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
         self.find_attribute_impl(aid)?.attribute(aid)
     }
 
-    fn find_attribute_impl(&self, aid: AId) -> Option<SvgNode<'a, 'input>> {
+    pub(crate) fn find_attribute_impl(&self, aid: AId) -> Option<SvgNode<'a, 'input>> {
+        if self.d.inherited_bits & attr_bit(aid) == 0 {
+            return None;
+        }
         if aid.is_inheritable() {
             for n in self.ancestors() {
                 if n.has_attribute(aid) {
@@ -1651,6 +1667,33 @@ mod static_hash_tests {
             .map(|n| n.static_hash().unwrap())
             .collect();
         (hashes[0], hashes[1])
+    }
+
+    #[test]
+    fn inherited_paint_is_resolved_only_in_its_own_branch() {
+        let shape = || element(EId::Path, vec![], vec![], None);
+        let svg = element(
+            EId::Svg,
+            vec![attr(AId::Fill, "red")],
+            vec![
+                element(EId::G, vec![attr(AId::Stroke, "blue")], vec![shape()], None),
+                element(EId::G, vec![attr(AId::Fill, "green")], vec![shape()], None),
+            ],
+            None,
+        );
+        let nested = NestedSvgDocument::from_nodes(vec![Some(svg)]);
+        let doc = Document::try_from(&nested).unwrap();
+        let values: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.tag_name() == Some(EId::Path))
+            .map(|n| {
+                (
+                    n.find_attribute::<&str>(AId::Fill),
+                    n.find_attribute::<&str>(AId::Stroke),
+                )
+            })
+            .collect();
+        assert_eq!(values, [(Some("red"), Some("blue")), (Some("green"), None)]);
     }
 
     #[test]
