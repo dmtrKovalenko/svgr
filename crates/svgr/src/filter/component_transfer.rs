@@ -9,21 +9,54 @@ use usvgr::filter::{ComponentTransfer, TransferFunction};
 ///
 /// Input image pixels should have an **unpremultiplied alpha**.
 pub fn apply(fe: &ComponentTransfer, src: ImageRefMut) {
+    // Not worth a table for less pixels than it has entries.
+    if src.data.len() < 256 {
+        for pixel in src.data {
+            if !is_dummy(fe.func_r()) {
+                pixel.r = transfer(fe.func_r(), pixel.r);
+            }
+            if !is_dummy(fe.func_g()) {
+                pixel.g = transfer(fe.func_g(), pixel.g);
+            }
+            if !is_dummy(fe.func_b()) {
+                pixel.b = transfer(fe.func_b(), pixel.b);
+            }
+            if !is_dummy(fe.func_a()) {
+                pixel.a = transfer(fe.func_a(), pixel.a);
+            }
+        }
+        return;
+    }
+
+    // A function maps one of 256 values, a table of its results is used for every pixel.
+    let table = |func: &TransferFunction| {
+        (!is_dummy(func)).then(|| {
+            let mut table = [0u8; 256];
+            for (value, result) in table.iter_mut().enumerate() {
+                *result = transfer(func, value as u8);
+            }
+            table
+        })
+    };
+    let (r, g, b, a) = (
+        table(fe.func_r()),
+        table(fe.func_g()),
+        table(fe.func_b()),
+        table(fe.func_a()),
+    );
+
     for pixel in src.data {
-        if !is_dummy(fe.func_r()) {
-            pixel.r = transfer(fe.func_r(), pixel.r);
+        if let Some(table) = &r {
+            pixel.r = table[pixel.r as usize];
         }
-
-        if !is_dummy(fe.func_b()) {
-            pixel.b = transfer(fe.func_b(), pixel.b);
+        if let Some(table) = &g {
+            pixel.g = table[pixel.g as usize];
         }
-
-        if !is_dummy(fe.func_g()) {
-            pixel.g = transfer(fe.func_g(), pixel.g);
+        if let Some(table) = &b {
+            pixel.b = table[pixel.b as usize];
         }
-
-        if !is_dummy(fe.func_a()) {
-            pixel.a = transfer(fe.func_a(), pixel.a);
+        if let Some(table) = &a {
+            pixel.a = table[pixel.a as usize];
         }
     }
 }
