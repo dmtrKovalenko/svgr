@@ -32,15 +32,75 @@ impl FastDrawPixmap for PixmapMut<'_> {
         mask: Option<&Mask>,
     ) {
         // tiny-skia repeats the edge of a pixmap drawn at a negative offset, keep that
-        if transform.is_identity()
-            && mask.is_none()
-            && paint.blend_mode == BlendMode::SourceOver
-            && x >= 0
-            && y >= 0
-        {
-            source_over(self, x, y, src, paint.opacity);
-        } else {
+        if !transform.is_identity() || mask.is_some() || x < 0 || y < 0 {
             self.draw_pixmap(x, y, src, paint, transform, mask);
+            return;
+        }
+
+        // The operators of `feComposite` and the common modes of `feBlend`. Every formula
+        // comes twice: for channels in 0..=1 and times 255 for channels in 0..=255.
+        let opacity = paint.opacity;
+        match paint.blend_mode {
+            // Vectorized for aarch64 only
+            BlendMode::SourceOver if cfg!(target_arch = "aarch64") && opacity == 1.0 => {
+                for_each_row(self, x, y, src, source_over_row)
+            }
+            BlendMode::SourceOver => source_over(self, x, y, src, opacity),
+            BlendMode::SourceIn => blend(
+                self,
+                x,
+                y,
+                src,
+                opacity,
+                |s, _, _, da| s * da,
+                |s, _, _, da| s * da,
+            ),
+            BlendMode::SourceOut => blend(
+                self,
+                x,
+                y,
+                src,
+                opacity,
+                |s, _, _, da| s * (1.0 - da),
+                |s, _, _, da| s * (255 - da),
+            ),
+            BlendMode::SourceAtop => blend(
+                self,
+                x,
+                y,
+                src,
+                opacity,
+                |s, d, sa, da| s * da + d * (1.0 - sa),
+                |s, d, sa, da| s * da + d * (255 - sa),
+            ),
+            BlendMode::Xor => blend(
+                self,
+                x,
+                y,
+                src,
+                opacity,
+                |s, d, sa, da| s * (1.0 - da) + d * (1.0 - sa),
+                |s, d, sa, da| s * (255 - da) + d * (255 - sa),
+            ),
+            BlendMode::Multiply => blend(
+                self,
+                x,
+                y,
+                src,
+                opacity,
+                |s, d, sa, da| s * (1.0 - da) + d * (1.0 - sa) + s * d,
+                |s, d, sa, da| s * (255 - da) + d * (255 - sa) + s * d,
+            ),
+            BlendMode::Screen => blend(
+                self,
+                x,
+                y,
+                src,
+                opacity,
+                |s, d, _, _| s + d - s * d,
+                |s, d, _, _| (s + d) * 255 - s * d,
+            ),
+            _ => self.draw_pixmap(x, y, src, paint, transform, mask),
         }
     }
 }
@@ -141,6 +201,177 @@ fn source_over(dst: &mut PixmapMut, x: i32, y: i32, src: PixmapRef, opacity: f32
             }
         }
     }
+}
+
+/// Source-over of a row at full opacity in integers: `s + d * (255 - sa) / 255` rounded
+/// to the nearest. The same values as the floating point pipeline: the exact result is a
+/// multiple of 1/255, never half way between two integers, where its rounding errors
+/// could matter.
+#[inline]
+fn source_over_row(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    let (src, dst) = source_over_neon(src, dst);
+
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        match s[3] {
+            // A transparent pixel can have a color: the filter of an image undershoots
+            // alpha more than the color. It is not added.
+            0 => {}
+            255 => d.copy_from_slice(s),
+            alpha => {
+                let inv = 255 - alpha as u32;
+                for channel in 0..4 {
+                    let blended = s[channel] as u32 + div255(d[channel] as u32 * inv);
+                    d[channel] = blended.min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// `source_over_row` for blocks of 16 pixels, returns what is left of the row.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn source_over_neon<'s, 'd>(src: &'s [u8], dst: &'d mut [u8]) -> (&'s [u8], &'d mut [u8]) {
+    use std::arch::aarch64::*;
+
+    const BLOCK: usize = 16 * 4;
+    let mut src = src.chunks_exact(BLOCK);
+    let mut dst = dst.chunks_exact_mut(BLOCK);
+    // `zip` would drop a block of `src` when `dst` ends first
+    debug_assert_eq!(src.len(), dst.len());
+    for (s, d) in (&mut src).zip(&mut dst) {
+        // SAFETY: NEON is part of every aarch64 target of std, both blocks are 64 bytes.
+        unsafe {
+            let source = vld4q_u8(s.as_ptr());
+            let alpha = source.3;
+            if vmaxvq_u8(alpha) == 0 {
+                continue;
+            }
+            if vminvq_u8(alpha) == 255 {
+                d.copy_from_slice(s);
+                continue;
+            }
+
+            let inv = vmvnq_u8(alpha);
+            // Zero for transparent pixels, their color is not added
+            let visible = vtstq_u8(alpha, alpha);
+            let blend = |s: uint8x16_t, d: uint8x16_t| {
+                // `(v + ((v + 128) >> 8) + 128) >> 8`, `div255` in 16 bit
+                let low = vmull_u8(vget_low_u8(d), vget_low_u8(inv));
+                let high = vmull_high_u8(d, inv);
+                let low = vraddhn_u16(low, vrshrq_n_u16::<8>(low));
+                let kept = vraddhn_high_u16(low, high, vrshrq_n_u16::<8>(high));
+                vqaddq_u8(vandq_u8(s, visible), kept)
+            };
+            let canvas = vld4q_u8(d.as_ptr());
+            let result = uint8x16x4_t(
+                blend(source.0, canvas.0),
+                blend(source.1, canvas.1),
+                blend(source.2, canvas.2),
+                blend(source.3, canvas.3),
+            );
+            vst4q_u8(d.as_mut_ptr(), result);
+        }
+    }
+    (src.remainder(), dst.into_remainder())
+}
+
+/// Calls `f` with every row of `src` at (`x`, `y`) and the row of `dst` under it, cut to the
+/// pixels they share.
+#[inline(always)]
+fn for_each_row(
+    dst: &mut PixmapMut,
+    x: i32,
+    y: i32,
+    src: PixmapRef,
+    mut f: impl FnMut(&[u8], &mut [u8]),
+) {
+    // The pixels before the first shared one in `src` and `dst`, and how many are shared.
+    let overlap = |offset: i32, src_len: u32, dst_len: u32| {
+        let src_start = (offset as i64).min(0).unsigned_abs() as usize;
+        let dst_start = offset.max(0) as usize;
+        let len = (src_len as usize)
+            .saturating_sub(src_start)
+            .min((dst_len as usize).saturating_sub(dst_start));
+        (src_start, dst_start, len)
+    };
+    let (src_x, dst_x, width) = overlap(x, src.width(), dst.width());
+    let (src_y, dst_y, height) = overlap(y, src.height(), dst.height());
+    if width == 0 || height == 0 {
+        return;
+    }
+
+    let (src_stride, dst_stride) = (src.width() as usize * 4, dst.width() as usize * 4);
+    let src_rows = src.data().chunks_exact(src_stride).skip(src_y);
+    let dst_rows = dst.data_mut().chunks_exact_mut(dst_stride).skip(dst_y);
+    for (src, dst) in src_rows.zip(dst_rows).take(height) {
+        f(
+            &src[src_x * 4..][..width * 4],
+            &mut dst[dst_x * 4..][..width * 4],
+        );
+    }
+}
+
+/// Blends `src` at (`x`, `y`) into `dst` with `f(source, destination, source alpha,
+/// destination alpha)` for every channel, alpha included. The arithmetic of tiny-skia's
+/// floating point pipeline for the blend modes that are one such formula.
+///
+/// At full opacity `f_255`, the formula times 255 in integers, is divided by 255 and
+/// rounded instead. That is the same value: the exact result is a multiple of 1/255 and
+/// never half way between two integers, where the rounding errors of `f` could matter.
+#[inline(always)]
+fn blend(
+    dst: &mut PixmapMut,
+    x: i32,
+    y: i32,
+    src: PixmapRef,
+    opacity: f32,
+    f: impl Fn(f32, f32, f32, f32) -> f32,
+    f_255: impl Fn(u32, u32, u32, u32) -> u32,
+) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    for_each_row(dst, x, y, src, |src_row, dst_row| {
+        if opacity == 1.0 {
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let (sa, da) = (s[3] as u32, d[3] as u32);
+                for channel in 0..4 {
+                    let value = f_255(s[channel] as u32, d[channel] as u32, sa, da);
+                    d[channel] = ((value + 127) / 255).min(255) as u8;
+                }
+            }
+            return;
+        }
+
+        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            let mut source = [
+                UNIT[s[0] as usize],
+                UNIT[s[1] as usize],
+                UNIT[s[2] as usize],
+                UNIT[s[3] as usize],
+            ];
+            if opacity != 1.0 {
+                for channel in &mut source {
+                    *channel *= opacity;
+                }
+            }
+            let destination = [
+                UNIT[d[0] as usize],
+                UNIT[d[1] as usize],
+                UNIT[d[2] as usize],
+                UNIT[d[3] as usize],
+            ];
+
+            for channel in 0..4 {
+                d[channel] = unit_to_u8(f(
+                    source[channel],
+                    destination[channel],
+                    source[3],
+                    destination[3],
+                ));
+            }
+        }
+    });
 }
 
 /// Source-over of `src` placed at the fractional position (`x`, `y`) with bilinear
@@ -298,6 +529,74 @@ mod tests {
                     index % 4,
                     &dst.data()[pixel * 4..pixel * 4 + 4],
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn blend_modes_match_tiny_skia_exactly() {
+        let mut seed = 0xFEED_F00D;
+        for blend_mode in [
+            BlendMode::SourceIn,
+            BlendMode::SourceOut,
+            BlendMode::SourceAtop,
+            BlendMode::Xor,
+            BlendMode::Multiply,
+            BlendMode::Screen,
+        ] {
+            for (x, y, opacity) in [(0, 0, 1.0), (7, 3, 1.0), (5, 9, 0.5), (30, 20, 0.33)] {
+                let src = random_premultiplied(37, 29, &mut seed);
+                let dst = random_premultiplied(48, 40, &mut seed);
+                let paint = PixmapPaint {
+                    opacity,
+                    blend_mode,
+                    ..Default::default()
+                };
+
+                let mut expected = dst.clone();
+                expected.draw_pixmap(x, y, src.as_ref(), &paint, Transform::identity(), None);
+                let mut actual = dst.clone();
+                actual.fast_draw_pixmap(x, y, src.as_ref(), &paint, Transform::identity(), None);
+
+                assert!(
+                    expected.data() == actual.data(),
+                    "{blend_mode:?} at offset ({x}, {y}) opacity {opacity}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn integer_source_over_matches_the_floating_point_one() {
+        // Every source channel, source alpha and destination channel. The transparent
+        // pixel at the end of each block keeps the shortcuts from hiding the blending.
+        let destination: Vec<u8> = (0..=255u8)
+            .flat_map(|d| [d, d, d, d, 255 - d, d, d / 2, d])
+            .collect();
+        for sa in 0..=255u8 {
+            for s in 0..=255u8 {
+                let mut src: Vec<u8> = [s, s, s, sa].repeat(destination.len() / 4);
+                for pixel in src.chunks_exact_mut(4).skip(15).step_by(16) {
+                    pixel.copy_from_slice(&[s, 0, s, 0]);
+                }
+                let mut actual = destination.clone();
+                source_over_row(&src, &mut actual);
+
+                for ((s, d), actual) in src
+                    .chunks_exact(4)
+                    .zip(destination.chunks_exact(4))
+                    .zip(actual.chunks_exact(4))
+                {
+                    let inv_alpha = 1.0 - UNIT[s[3] as usize];
+                    for channel in 0..4 {
+                        let (s_c, d_c) = (UNIT[s[channel] as usize], UNIT[d[channel] as usize]);
+                        let expected = match s[3] {
+                            0 => d[channel],
+                            _ => unit_to_u8(d_c * inv_alpha + s_c),
+                        };
+                        assert_eq!(actual[channel], expected, "{s:?} over {d:?}");
+                    }
+                }
             }
         }
     }
