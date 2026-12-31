@@ -382,55 +382,36 @@ fn has_exact_coordinates(canvas: &PixmapMut) -> bool {
     canvas.width() <= MAX_TILE && canvas.height() <= MAX_TILE
 }
 
-/// Whether a path covers so little of the area around it that `fill_tiled`, which looks at
-/// every pixel of that area, is slower than tiny-skia, which only visits covered ones.
-fn is_sparse(path: &tiny_skia::Path) -> bool {
+/// Whether the path is one rectangle with horizontal and vertical edges.
+fn is_axis_aligned_rect(path: &tiny_skia::Path) -> bool {
     use tiny_skia::PathSegment;
 
-    // The area of the polygon through all points of every contour, curves are close enough
-    // to that. An open contour is filled as if it was closed.
-    let cross = |a: tiny_skia::Point, b: tiny_skia::Point| {
-        a.x as f64 * b.y as f64 - b.x as f64 * a.y as f64
-    };
-    let (mut largest, mut sum) = (0.0f64, 0.0f64);
-    let mut finish = |doubled: f64| {
-        let area = doubled.abs() / 2.0;
-        largest = largest.max(area);
-        sum += area;
-    };
-    let zero = tiny_skia::Point::zero();
-    let (mut start, mut last, mut doubled) = (zero, zero, 0.0);
-    for segment in path.segments() {
-        let points = match segment {
-            PathSegment::MoveTo(p) => {
-                finish(doubled + cross(last, start));
-                (start, last, doubled) = (p, p, 0.0);
-                continue;
-            }
-            PathSegment::LineTo(p) => [p, p, p],
-            PathSegment::QuadTo(p1, p) => [p1, p, p],
-            PathSegment::CubicTo(p1, p2, p) => [p1, p2, p],
-            PathSegment::Close => [start, start, start],
-        };
-        for p in points {
-            doubled += cross(last, p);
-            last = p;
+    let mut corners = Vec::with_capacity(5);
+    for (i, segment) in path.segments().enumerate() {
+        match segment {
+            PathSegment::MoveTo(p) if i == 0 => corners.push(p),
+            PathSegment::LineTo(p) if corners.len() < 5 => corners.push(p),
+            PathSegment::Close if corners.len() >= 4 => {}
+            _ => return false,
         }
     }
-    finish(doubled + cross(last, start));
-
-    // The other contours can be holes in the largest one.
-    let area = largest - (sum - largest);
-    let bounds = path.bounds();
-    area * 32.0 < bounds.width() as f64 * bounds.height() as f64
+    if corners.len() == 5 && corners[4] == corners[0] {
+        corners.pop();
+    }
+    let [a, b, c, d] = corners[..] else {
+        return false;
+    };
+    (a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y)
+        || (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x)
 }
 
-/// Fills `path` with `tile` repeated in both directions, source-over. `inverse` maps
+/// Fills the rectangle `path` with `tile` repeated in both directions, source-over. `inverse` maps
 /// canvas pixels to tile pixels and only moves them: every canvas pixel is one tile pixel,
 /// read like tiny-skia's pattern reads it. The result is the same as `fill_path` with that
 /// pattern, without its pipeline that gathers and blends every pixel in floating point.
 ///
-/// `None` when this would not be faster, nothing is drawn then.
+/// `None` when this would not be faster, nothing is drawn then. Only a rectangle covers all
+/// of its bounds: for other shapes it takes longer to find the covered pixels.
 pub(crate) fn fill_tiled(
     dst: &mut PixmapMut,
     tile: PixmapRef,
@@ -447,6 +428,9 @@ pub(crate) fn fill_tiled(
     }
 
     let path = path.clone().transform(transform)?;
+    if !is_axis_aligned_rect(&path) {
+        return None;
+    }
     let bounds = path.bounds();
     let range = |from: f32, to: f32, len: u32| {
         let from = (from.floor().max(0.0) as u32).min(len) as usize;
@@ -456,10 +440,12 @@ pub(crate) fn fill_tiled(
     let columns = range(bounds.left(), bounds.right(), dst.width())?;
     let rows = range(bounds.top(), bounds.bottom(), dst.height())?;
 
-    // The coverage has the size of the canvas: the path rasterizer rounds curves
-    // differently at another origin. Clearing and reading it has to pay off.
-    let canvas = dst.width() as usize * dst.height() as usize;
-    if columns.len() * rows.len() < canvas / 8 || is_sparse(&path) {
+    // The coverage has the size of the canvas and the whole tile is checked, both have to
+    // pay off.
+    let area = columns.len() * rows.len();
+    if area < dst.width() as usize * dst.height() as usize / 8
+        || area < tile.width() as usize * tile.height() as usize
+    {
         return None;
     }
     // tiny-skia adds the color of transparent pixels, the filter of an image makes some.
@@ -764,8 +750,7 @@ mod tests {
         let mut seed = 0x7157_ED00;
         let tile = random_premultiplied(13, 9, &mut seed);
         let mut builder = tiny_skia::PathBuilder::new();
-        builder.push_circle(40.0, 30.0, 26.5);
-        builder.push_rect(tiny_skia::Rect::from_xywh(2.25, 3.5, 30.0, 20.0).unwrap());
+        builder.push_rect(tiny_skia::Rect::from_xywh(2.25, 3.5, 60.4, 50.7).unwrap());
         let path = builder.finish().unwrap();
 
         for (pattern_ts, transform) in [
@@ -816,37 +801,38 @@ mod tests {
     }
 
     #[test]
-    fn sparse_paths_are_left_to_tiny_skia() {
+    fn only_rectangles_are_recognized() {
         use tiny_skia::{PathBuilder, Rect};
-        let sparse = |build: &dyn Fn(&mut PathBuilder)| {
+        let rect = Rect::from_xywh(3.0, 4.0, 50.0, 60.5).unwrap();
+        let path = PathBuilder::from_rect(rect);
+        assert!(is_axis_aligned_rect(&path));
+        let scaled = Transform::from_row(-2.0, 0.0, 0.0, 1.5, 7.0, 0.3);
+        assert!(is_axis_aligned_rect(
+            &path.clone().transform(scaled).unwrap()
+        ));
+        let rotated = path.transform(Transform::from_rotate(3.0)).unwrap();
+        assert!(!is_axis_aligned_rect(&rotated));
+
+        let polygon = |points: &[(f32, f32)]| {
             let mut builder = PathBuilder::new();
-            build(&mut builder);
-            is_sparse(&builder.finish().unwrap())
+            builder.move_to(points[0].0, points[0].1);
+            for (x, y) in &points[1..] {
+                builder.line_to(*x, *y);
+            }
+            builder.close();
+            is_axis_aligned_rect(&builder.finish().unwrap())
         };
-        let rect = |l, t, r, b| Rect::from_ltrb(l, t, r, b).unwrap();
+        assert!(polygon(&[(0.0, 0.0), (0.0, 9.0), (9.0, 9.0), (9.0, 0.0)]));
+        assert!(!polygon(&[(0.0, 0.0), (9.0, 9.0), (9.0, 0.0), (0.0, 9.0)]));
+        assert!(!polygon(&[(0.0, 0.0), (9.0, 0.0), (9.0, 9.0)]));
 
-        assert!(sparse(&|b| {
-            b.push_rect(rect(0.0, 0.0, 2.0, 2.0));
-            b.push_rect(rect(98.0, 98.0, 100.0, 100.0));
-        }));
-        // An open line that is closed by going back
-        assert!(sparse(&|b| {
-            b.move_to(0.0, 20.0);
-            b.line_to(384.0, 216.0);
-        }));
-        // A thin frame, the second contour is a hole
-        assert!(sparse(&|b| {
-            b.push_rect(rect(0.0, 0.0, 400.0, 400.0));
-            b.push_rect(rect(1.0, 1.0, 399.0, 399.0));
-        }));
-
-        assert!(!sparse(&|b| b.push_circle(50.0, 50.0, 40.0)));
-        assert!(!sparse(&|b| b.push_rect(rect(10.0, 10.0, 20.0, 90.0))));
-        assert!(!sparse(&|b| {
-            b.move_to(0.0, 0.0);
-            b.line_to(90.0, 0.0);
-            b.line_to(90.0, 90.0);
-        }));
+        let mut builder = PathBuilder::new();
+        builder.push_rect(rect);
+        builder.push_rect(rect);
+        assert!(!is_axis_aligned_rect(&builder.finish().unwrap()));
+        let mut builder = PathBuilder::new();
+        builder.push_circle(9.0, 9.0, 9.0);
+        assert!(!is_axis_aligned_rect(&builder.finish().unwrap()));
     }
 
     #[test]
