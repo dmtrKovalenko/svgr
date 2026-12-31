@@ -13,7 +13,7 @@ pub use svgrtypes::{Align, AspectRatio};
 
 pub use tiny_skia_path;
 
-use crate::hashers::CustomHash;
+use crate::hashers::{impl_hash, CustomHash};
 use crate::PreloadedImageData;
 
 pub use self::geom::*;
@@ -281,14 +281,9 @@ pub struct BaseGradient {
     pub(crate) stops: Vec<Stop>,
 }
 
-impl std::hash::Hash for BaseGradient {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.transform.custom_hash(state);
-        self.spread_method.hash(state);
-        self.stops.hash(state);
-    }
-}
+impl_hash!(struct BaseGradient { id, transform, spread_method, stops } skip {
+    units, // resolved during parsing
+});
 
 impl BaseGradient {
     /// Element's ID.
@@ -331,16 +326,7 @@ pub struct LinearGradient {
     pub(crate) y2: f32,
 }
 
-impl std::hash::Hash for LinearGradient {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.x1.to_bits().hash(state);
-        self.y1.to_bits().hash(state);
-        self.x2.to_bits().hash(state);
-        self.y2.to_bits().hash(state);
-        self.base.hash(state);
-    }
-}
+impl_hash!(struct LinearGradient { base, x1, y1, x2, y2 });
 
 impl LinearGradient {
     /// `x1` coordinate.
@@ -386,18 +372,7 @@ pub struct RadialGradient {
     pub(crate) fr: PositiveF32,
 }
 
-impl std::hash::Hash for RadialGradient {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.cx.to_bits().hash(state);
-        self.cy.to_bits().hash(state);
-        self.r.hash(state);
-        self.fx.to_bits().hash(state);
-        self.fy.to_bits().hash(state);
-        self.fr.hash(state);
-        self.base.hash(state);
-    }
-}
+impl_hash!(struct RadialGradient { base, cx, cy, r, fx, fy, fr });
 
 impl RadialGradient {
     /// `cx` coordinate.
@@ -489,15 +464,9 @@ pub struct Pattern {
     pub(crate) root: Group,
 }
 
-impl std::hash::Hash for Pattern {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.transform.custom_hash(state);
-        self.rect.custom_hash(state);
-        self.view_box.hash(state);
-        self.root.hash(state);
-    }
-}
+impl_hash!(struct Pattern { id, transform, rect, view_box, root } skip {
+    units, content_units, // resolved during parsing
+});
 
 impl Pattern {
     /// Element's ID.
@@ -541,6 +510,12 @@ pub type StrokeWidth = NonZeroPositiveF32;
 /// Just like `f32` but immutable and guarantee to be >=1.0.
 #[derive(Clone, Copy, Debug)]
 pub struct StrokeMiterlimit(f32);
+
+impl std::hash::Hash for StrokeMiterlimit {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
 
 impl StrokeMiterlimit {
     /// Creates a new `StrokeMiterlimit` value.
@@ -633,22 +608,9 @@ pub struct Stroke {
     pub(crate) context_element: Option<ContextElement>,
 }
 
-impl std::hash::Hash for Stroke {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.paint.hash(state);
-        self.dasharray
-            .as_ref()
-            .map(|vec| vec.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
-            .hash(state);
-        self.dashoffset.to_bits().hash(state);
-
-        self.miterlimit.0.to_bits().hash(state);
-        self.opacity.hash(state);
-        self.width.hash(state);
-        self.linecap.hash(state);
-        self.linejoin.hash(state);
-    }
-}
+impl_hash!(struct Stroke {
+    paint, dasharray, dashoffset, miterlimit, opacity, width, linecap, linejoin, context_element,
+});
 
 impl Stroke {
     /// Stroke paint.
@@ -750,21 +712,12 @@ pub(crate) enum ContextElement {
     PathNode(Transform, Option<NonZeroRect>),
 }
 
-impl std::hash::Hash for ContextElement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            ContextElement::UseNode => 0.hash(state),
-            ContextElement::PathNode(transform, rect) => {
-                1.hash(state);
-                transform.custom_hash(state);
-
-                if let Some(rect) = rect {
-                    rect.custom_hash(state);
-                }
-            }
-        }
+impl_hash!(
+    enum ContextElement {
+        UseNode,
+        PathNode(transform, bbox),
     }
-}
+);
 
 /// A fill style.
 #[derive(Clone, Debug, Hash)]
@@ -859,16 +812,14 @@ impl PartialEq for Paint {
     }
 }
 
-impl std::hash::Hash for Paint {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            Paint::Color(color) => color.hash(state),
-            Paint::LinearGradient(gradient) => gradient.hash(state),
-            Paint::RadialGradient(gradient) => gradient.hash(state),
-            Paint::Pattern(pattern) => pattern.hash(state),
-        }
+impl_hash!(
+    enum Paint {
+        Color(color),
+        LinearGradient(gradient),
+        RadialGradient(gradient),
+        Pattern(pattern),
     }
-}
+);
 
 /// A clip-path element.
 ///
@@ -881,14 +832,7 @@ pub struct ClipPath {
     pub(crate) root: Group,
 }
 
-impl std::hash::Hash for ClipPath {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.transform.custom_hash(state);
-        self.clip_path.hash(state);
-        self.root.hash(state);
-    }
-}
+impl_hash!(struct ClipPath { id, transform, clip_path, root });
 
 impl ClipPath {
     pub(crate) fn empty(id: NonEmptyString) -> Self {
@@ -955,15 +899,7 @@ pub struct Mask {
     pub(crate) root: Group,
 }
 
-impl std::hash::Hash for Mask {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.rect.custom_hash(state);
-        self.kind.hash(state);
-        self.mask.hash(state);
-        self.root.hash(state);
-    }
-}
+impl_hash!(struct Mask { id, rect, kind, mask, root });
 
 impl Mask {
     /// Element's ID.
@@ -1532,18 +1468,7 @@ pub enum FastShapeKind {
     },
 }
 
-impl std::hash::Hash for FastShapeKind {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let (tag, rect, rx, ry) = match *self {
-            FastShapeKind::Ellipse(rect) => (0u8, rect, 0.0, 0.0),
-            FastShapeKind::RoundRect { rect, rx, ry } => (1u8, rect, rx, ry),
-        };
-        tag.hash(state);
-        for value in [rect.x(), rect.y(), rect.width(), rect.height(), rx, ry] {
-            value.to_bits().hash(state);
-        }
-    }
-}
+impl_hash!(enum FastShapeKind { Ellipse(rect), RoundRect { rect, rx, ry } });
 
 /// A basic shape a renderer can draw natively: `circle`, `ellipse` or a rounded `rect`.
 ///
@@ -1666,22 +1591,12 @@ pub struct Path {
     pub(crate) static_hash: Option<u64>,
 }
 
-impl std::hash::Hash for Path {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.visibility.hash(state);
-        self.fill.hash(state);
-        self.stroke.hash(state);
-        self.paint_order.hash(state);
-        self.rendering_mode.hash(state);
-        self.data.custom_hash(state);
-        self.abs_transform.custom_hash(state);
-        self.bounding_box.custom_hash(state);
-        self.abs_bounding_box.custom_hash(state);
-        self.stroke_bounding_box.custom_hash(state);
-        self.abs_stroke_bounding_box.custom_hash(state);
-    }
-}
+impl_hash!(struct Path {
+    id, visibility, fill, stroke, paint_order, rendering_mode, data, abs_transform, bounding_box,
+    abs_bounding_box, stroke_bounding_box, abs_stroke_bounding_box,
+} skip {
+    static_hash, // a cache key of its own
+});
 
 impl Path {
     pub(crate) fn new_simple(data: Arc<tiny_skia_path::Path>) -> Option<Self> {
@@ -1959,17 +1874,12 @@ pub struct Image {
     pub(crate) kind: ImageKind,
 }
 
-impl std::hash::Hash for Image {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Do not hash the id and the kind
-        self.visibility.hash(state);
-        self.view_box.hash(state);
-        self.rendering_mode.hash(state);
-        self.abs_transform.custom_hash(state);
-        self.abs_bounding_box.custom_hash(state);
-        self.origin_href.hash(state);
-    }
-}
+impl_hash!(struct Image {
+    visibility, view_box, rendering_mode, abs_transform, abs_bounding_box, origin_href,
+} skip {
+    id,
+    kind, // the pixels are identified by `origin_href`
+});
 
 impl Image {
     /// Element's ID.

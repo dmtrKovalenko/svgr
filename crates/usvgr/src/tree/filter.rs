@@ -7,6 +7,7 @@
 use strict_num::PositiveF32;
 use svgrtypes::AspectRatio;
 
+use crate::hashers::impl_hash;
 use crate::{
     BlendMode, Color, Group, ImageRendering, NonEmptyString, NonZeroF32, NonZeroRect, Opacity,
 };
@@ -21,15 +22,7 @@ pub struct Filter {
     pub(crate) primitives: Vec<Primitive>,
 }
 
-impl std::hash::Hash for Filter {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        use crate::hashers::CustomHash;
-
-        self.id.hash(state);
-        self.rect.custom_hash(state);
-        self.primitives.hash(state);
-    }
-}
+impl_hash!(struct Filter { id, rect, primitives });
 
 impl Filter {
     /// Element's ID.
@@ -62,16 +55,7 @@ pub struct Primitive {
     pub(crate) kind: Kind,
 }
 
-impl std::hash::Hash for Primitive {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        use crate::hashers::CustomHash;
-
-        self.rect.custom_hash(state);
-        self.color_interpolation.hash(state);
-        self.result.hash(state);
-        self.kind.hash(state);
-    }
-}
+impl_hash!(struct Primitive { rect, color_interpolation, result, kind });
 
 impl Primitive {
     /// Filter subregion.
@@ -240,26 +224,14 @@ pub enum ColorMatrixKind {
     LuminanceToAlpha,
 }
 
-impl std::hash::Hash for ColorMatrixKind {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            ColorMatrixKind::Matrix(m) => {
-                for v in m {
-                    v.to_bits().hash(state);
-                }
-            }
-            ColorMatrixKind::Saturate(v) => {
-                v.get().to_bits().hash(state);
-            }
-            ColorMatrixKind::HueRotate(v) => {
-                v.to_bits().hash(state);
-            }
-            ColorMatrixKind::LuminanceToAlpha => {
-                0u8.hash(state);
-            }
-        }
+impl_hash!(
+    enum ColorMatrixKind {
+        Matrix(values),
+        Saturate(value),
+        HueRotate(value),
+        LuminanceToAlpha,
     }
-}
+);
 
 impl Default for ColorMatrixKind {
     fn default() -> Self {
@@ -342,44 +314,13 @@ pub enum TransferFunction {
     },
 }
 
-impl std::hash::Hash for TransferFunction {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            TransferFunction::Identity => 0.hash(state),
-            TransferFunction::Table(values) => {
-                1u8.hash(state);
-                values
-                    .iter()
-                    .map(|f| f.to_bits().hash(state))
-                    .collect::<Vec<_>>()
-                    .hash(state);
-            }
-            TransferFunction::Discrete(values) => {
-                2u8.hash(state);
-                values
-                    .iter()
-                    .map(|f| f.to_bits().hash(state))
-                    .collect::<Vec<_>>()
-                    .hash(state);
-            }
-            TransferFunction::Linear { slope, intercept } => {
-                3u8.hash(state);
-                slope.to_bits().hash(state);
-                intercept.to_bits().hash(state);
-            }
-            TransferFunction::Gamma {
-                amplitude,
-                exponent,
-                offset,
-            } => {
-                4u8.hash(state);
-                amplitude.to_bits().hash(state);
-                exponent.to_bits().hash(state);
-                offset.to_bits().hash(state);
-            }
-        }
-    }
-}
+impl_hash!(enum TransferFunction {
+    Identity,
+    Table(values),
+    Discrete(values),
+    Linear { slope, intercept },
+    Gamma { amplitude, exponent, offset },
+});
 
 /// A composite filter primitive.
 ///
@@ -426,34 +367,7 @@ pub enum CompositeOperator {
     Arithmetic { k1: f32, k2: f32, k3: f32, k4: f32 },
 }
 
-impl std::hash::Hash for CompositeOperator {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            CompositeOperator::Over => {
-                0u8.hash(state);
-            }
-            CompositeOperator::In => {
-                1u8.hash(state);
-            }
-            CompositeOperator::Out => {
-                2u8.hash(state);
-            }
-            CompositeOperator::Atop => {
-                3u8.hash(state);
-            }
-            CompositeOperator::Xor => {
-                4u8.hash(state);
-            }
-            CompositeOperator::Arithmetic { k1, k2, k3, k4 } => {
-                5u8.hash(state);
-                k1.to_bits().hash(state);
-                k2.to_bits().hash(state);
-                k3.to_bits().hash(state);
-                k4.to_bits().hash(state);
-            }
-        }
-    }
-}
+impl_hash!(enum CompositeOperator { Over, In, Out, Atop, Xor, Arithmetic { k1, k2, k3, k4 } });
 
 /// A matrix convolution filter primitive.
 ///
@@ -468,16 +382,7 @@ pub struct ConvolveMatrix {
     pub(crate) preserve_alpha: bool,
 }
 
-impl std::hash::Hash for ConvolveMatrix {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.input.hash(state);
-        self.matrix.hash(state);
-        self.divisor.hash(state);
-        self.bias.to_bits().hash(state);
-        self.edge_mode.hash(state);
-        self.preserve_alpha.hash(state);
-    }
-}
+impl_hash!(struct ConvolveMatrix { input, matrix, divisor, bias, edge_mode, preserve_alpha });
 
 impl ConvolveMatrix {
     /// Identifies input for the given filter primitive.
@@ -533,19 +438,7 @@ pub struct ConvolveMatrixData {
     pub(crate) data: Vec<f32>,
 }
 
-impl std::hash::Hash for ConvolveMatrixData {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.target_x.hash(state);
-        self.target_y.hash(state);
-        self.columns.hash(state);
-        self.rows.hash(state);
-        self.data
-            .iter()
-            .map(|f| f.to_bits())
-            .collect::<Vec<_>>()
-            .hash(state);
-    }
-}
+impl_hash!(struct ConvolveMatrixData { target_x, target_y, columns, rows, data });
 
 impl ConvolveMatrixData {
     /// Returns a matrix's X target.
@@ -641,15 +534,9 @@ pub struct DisplacementMap {
     pub(crate) y_channel_selector: ColorChannel,
 }
 
-impl std::hash::Hash for DisplacementMap {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.input1.hash(state);
-        self.input2.hash(state);
-        self.scale.to_bits().hash(state);
-        self.x_channel_selector.hash(state);
-        self.y_channel_selector.hash(state);
-    }
-}
+impl_hash!(struct DisplacementMap {
+    input1, input2, scale, x_channel_selector, y_channel_selector,
+});
 
 impl DisplacementMap {
     /// Identifies input for the given filter primitive.
@@ -714,17 +601,7 @@ pub struct DropShadow {
     pub(crate) opacity: Opacity,
 }
 
-impl std::hash::Hash for DropShadow {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.input.hash(state);
-        self.dx.to_bits().hash(state);
-        self.dy.to_bits().hash(state);
-        self.std_dev_x.hash(state);
-        self.std_dev_y.hash(state);
-        self.color.hash(state);
-        self.opacity.hash(state);
-    }
-}
+impl_hash!(struct DropShadow { input, dx, dy, std_dev_x, std_dev_y, color, opacity });
 
 impl DropShadow {
     /// Identifies input for the given filter primitive.
@@ -842,22 +719,7 @@ pub struct Image {
     pub(crate) data: ImageKind,
 }
 
-impl std::hash::Hash for Image {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Do not hash the raw image data, `original_href` identifies it.
-        self.original_href.hash(state);
-        self.aspect.hash(state);
-        self.rendering_mode.hash(state);
-        // The referenced/wrapped content affects rendering, so it must be part of the hash.
-        match self.data {
-            ImageKind::Image(_) => 0u8.hash(state),
-            ImageKind::Use(ref group) => {
-                1u8.hash(state);
-                group.hash(state);
-            }
-        }
-    }
-}
+impl_hash!(struct Image { original_href, aspect, rendering_mode, data });
 
 impl Image {
     /// Value of the `preserveAspectRatio` attribute.
@@ -894,6 +756,17 @@ pub enum ImageKind {
     Use(Box<Group>),
 }
 
+impl std::hash::Hash for ImageKind {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            // `Image::original_href` identifies the image data.
+            ImageKind::Image(_) => {}
+            ImageKind::Use(group) => group.hash(state),
+        }
+    }
+}
+
 /// A diffuse lighting filter primitive.
 ///
 /// `feDiffuseLighting` element in the SVG.
@@ -906,15 +779,9 @@ pub struct DiffuseLighting {
     pub(crate) light_source: LightSource,
 }
 
-impl std::hash::Hash for DiffuseLighting {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.input.hash(state);
-        self.surface_scale.to_bits().hash(state);
-        self.diffuse_constant.to_bits().hash(state);
-        self.lighting_color.hash(state);
-        self.light_source.hash(state);
-    }
-}
+impl_hash!(struct DiffuseLighting {
+    input, surface_scale, diffuse_constant, lighting_color, light_source,
+});
 
 impl DiffuseLighting {
     /// Identifies input for the given filter primitive.
@@ -964,16 +831,9 @@ pub struct SpecularLighting {
     pub(crate) light_source: LightSource,
 }
 
-impl std::hash::Hash for SpecularLighting {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.input.hash(state);
-        self.surface_scale.to_bits().hash(state);
-        self.specular_constant.to_bits().hash(state);
-        self.specular_exponent.to_bits().hash(state);
-        self.lighting_color.hash(state);
-        self.light_source.hash(state);
-    }
-}
+impl_hash!(struct SpecularLighting {
+    input, surface_scale, specular_constant, specular_exponent, lighting_color, light_source,
+});
 
 impl SpecularLighting {
     /// Identifies input for the given filter primitive.
@@ -1112,33 +972,13 @@ pub struct SpotLight {
     pub limiting_cone_angle: Option<f32>,
 }
 
-impl std::hash::Hash for DistantLight {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.azimuth.to_bits().hash(state);
-        self.elevation.to_bits().hash(state);
-    }
-}
+impl_hash!(struct DistantLight { azimuth, elevation });
 
-impl std::hash::Hash for PointLight {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.x.to_bits().hash(state);
-        self.y.to_bits().hash(state);
-        self.z.to_bits().hash(state);
-    }
-}
+impl_hash!(struct PointLight { x, y, z });
 
-impl std::hash::Hash for SpotLight {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.x.to_bits().hash(state);
-        self.y.to_bits().hash(state);
-        self.z.to_bits().hash(state);
-        self.points_at_x.to_bits().hash(state);
-        self.points_at_y.to_bits().hash(state);
-        self.points_at_z.to_bits().hash(state);
-        self.specular_exponent.hash(state);
-        self.limiting_cone_angle.map(|v| v.to_bits().hash(state));
-    }
-}
+impl_hash!(struct SpotLight {
+    x, y, z, points_at_x, points_at_y, points_at_z, specular_exponent, limiting_cone_angle,
+});
 
 /// A merge filter primitive.
 ///
@@ -1220,13 +1060,7 @@ pub struct Offset {
     pub(crate) dy: f32,
 }
 
-impl std::hash::Hash for Offset {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.input.hash(state);
-        self.dx.to_bits().hash(state);
-        self.dy.to_bits().hash(state);
-    }
-}
+impl_hash!(struct Offset { input, dx, dy });
 
 impl Offset {
     /// Identifies input for the given filter primitive.
