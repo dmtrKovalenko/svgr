@@ -4,7 +4,7 @@
 
 use tiny_skia::IntSize;
 
-use crate::{render::Context, PixmapPool, SvgrCache};
+use crate::render::Context;
 
 pub fn apply(
     mask: &usvgr::Mask,
@@ -52,24 +52,15 @@ pub fn apply(
         )
         .expect("failed to allocate pixmap for mask");
 
-    if let Some(mask) = mask.mask() {
-        // here we are handling the recurision on self, and while we hold the reference to the
-        // cache lru instance this will OVERWRITE the existing pixmpa or cache entry
-        self::apply(
-            mask,
-            ctx,
-            transform,
-            pixmap,
-            &mut SvgrCache::none(),
-            &PixmapPool::new(),
-        );
-    }
-
     let mask_type = match mask.kind() {
         usvgr::MaskType::Luminance => tiny_skia::MaskType::Luminance,
         usvgr::MaskType::Alpha => tiny_skia::MaskType::Alpha,
     };
 
-    let mask = tiny_skia::Mask::from_pixmap(mask_pixmap.as_ref(), mask_type);
-    pixmap.apply_mask(&mask);
+    // Finish reading the layer before a nested mask reuses the cache or pool.
+    let coverage = tiny_skia::Mask::from_pixmap(mask_pixmap.as_ref(), mask_type);
+    if let Some(mask) = mask.mask() {
+        self::apply(mask, ctx, transform, pixmap, cache, pixmap_pool);
+    }
+    pixmap.apply_mask(&coverage);
 }

@@ -62,7 +62,7 @@ impl FastDrawPixmap for tiny_skia::Pixmap {
 
 /// `v / 255` rounded to the nearest integer, exact for `v <= 255 * 255`.
 #[inline(always)]
-fn div255(v: u32) -> u32 {
+pub(crate) fn div255(v: u32) -> u32 {
     let v = v + 128;
     (v + (v >> 8)) >> 8
 }
@@ -96,8 +96,8 @@ fn source_over(dst: &mut PixmapMut, x: i32, y: i32, src: PixmapRef, opacity: f32
     let (src_width, src_height) = (src.width() as i32, src.height() as i32);
     let left = x.max(0);
     let top = y.max(0);
-    let right = (x + src_width).min(dst_width);
-    let bottom = (y + src_height).min(dst_height);
+    let right = x.saturating_add(src_width).min(dst_width);
+    let bottom = y.saturating_add(src_height).min(dst_height);
     if left >= right || top >= bottom {
         return;
     }
@@ -112,33 +112,42 @@ fn source_over(dst: &mut PixmapMut, x: i32, y: i32, src: PixmapRef, opacity: f32
         let src_row = &src_data[src_start..src_start + row_len];
         let dst_row = &mut dst_data[dst_start..dst_start + row_len];
 
-        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-            // a transparent source leaves the destination as is, an opaque one replaces it
-            // (both exact in the floating point pipeline, see the tests)
-            if s[3] == 0 {
-                continue;
-            }
-            if s[3] == 255 && opacity == 1.0 {
-                d.copy_from_slice(s);
-                continue;
-            }
+        blend_row(dst_row, src_row, opacity);
+    }
+}
 
-            let mut source = [
-                UNIT[s[0] as usize],
-                UNIT[s[1] as usize],
-                UNIT[s[2] as usize],
-                UNIT[s[3] as usize],
-            ];
-            if opacity != 1.0 {
-                for channel in &mut source {
-                    *channel *= opacity;
-                }
-            }
+fn blend_row(dst_row: &mut [u8], src_row: &[u8], opacity: f32) {
+    for (s, d) in src_row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst_row.as_chunks_mut::<4>().0)
+    {
+        // a transparent source leaves the destination as is, an opaque one replaces it
+        // (both exact in the floating point pipeline, see the tests)
+        if s[3] == 0 {
+            continue;
+        }
+        if s[3] == 255 && opacity == 1.0 {
+            *d = *s;
+            continue;
+        }
 
-            let inv_alpha = 1.0 - source[3];
-            for channel in 0..4 {
-                d[channel] = unit_to_u8(UNIT[d[channel] as usize] * inv_alpha + source[channel]);
+        let mut source = [
+            UNIT[s[0] as usize],
+            UNIT[s[1] as usize],
+            UNIT[s[2] as usize],
+            UNIT[s[3] as usize],
+        ];
+        if opacity != 1.0 {
+            for channel in &mut source {
+                *channel *= opacity;
             }
+        }
+
+        let inv_alpha = 1.0 - source[3];
+        for channel in 0..4 {
+            d[channel] = unit_to_u8(UNIT[d[channel] as usize] * inv_alpha + source[channel]);
         }
     }
 }
@@ -185,7 +194,7 @@ pub(crate) fn source_over_translated(
         if sx < 0 || sy < 0 || sx >= src_width || sy >= src_height {
             return [0; 4];
         }
-        let index = ((sy * src_width + sx) * 4) as usize;
+        let index = (sy as usize * src_width as usize + sx as usize) * 4;
         [
             src_data[index] as u32,
             src_data[index + 1] as u32,
@@ -194,10 +203,23 @@ pub(crate) fn source_over_translated(
         ]
     };
 
-    // with a fractional offset the source covers one more row and column
-    for row in top.max(0)..(top + src_height + 1).min(dst_height) {
+    // With a fractional offset the source covers one more row and column.
+    let first = left.max(0);
+    let last = left
+        .saturating_add(src_width)
+        .saturating_add(1)
+        .min(dst_width);
+    if first >= last {
+        return;
+    }
+    for row in top.max(0)
+        ..top
+            .saturating_add(src_height)
+            .saturating_add(1)
+            .min(dst_height)
+    {
         let sy = row - top;
-        for column in left.max(0)..(left + src_width + 1).min(dst_width) {
+        for column in first..last {
             let sx = column - left;
             // the destination pixel mixes the source pixels at (sx - 1, sy - 1) .. (sx, sy)
             let samples = [
@@ -223,7 +245,7 @@ pub(crate) fn source_over_translated(
             if a == 0 {
                 continue;
             }
-            let index = ((row * dst_width + column) * 4) as usize;
+            let index = (row as usize * dst_width as usize + column as usize) * 4;
             let d = &mut dst_data[index..index + 4];
             let inv = 255 - a;
             for channel in 0..4 {

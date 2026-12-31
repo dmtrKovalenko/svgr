@@ -2,8 +2,27 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
-use crate::{cache, render::Context, PixmapPool, SvgrCache};
+use crate::{cache, render::Context, PixmapPool};
 use tiny_skia::IntSize;
+
+/// Recognize the path produced for a plain rectangular viewport. An
+/// integer rectangle needs no intermediate mask or antialiasing.
+pub(crate) fn pixel_rect(
+    clip: &usvgr::ClipPath,
+    transform: tiny_skia::Transform,
+) -> Option<tiny_skia::IntRect> {
+    let ts = transform.pre_concat(clip.transform());
+    if clip.clip_path().is_some() {
+        return None;
+    }
+    let [usvgr::Node::Path(path)] = clip.root().children() else {
+        return None;
+    };
+    if path.visibility() != usvgr::Visibility::Visible || path.fill().is_none() {
+        return None;
+    }
+    crate::geom::pixel_rect(path.data(), ts)
+}
 
 pub fn apply(
     clip: &usvgr::ClipPath,
@@ -12,6 +31,29 @@ pub fn apply(
     cache: &mut cache::SvgrCache,
     pixmap_pool: &cache::PixmapPool,
 ) {
+    if let Some(rect) = pixel_rect(clip, transform) {
+        let width = pixmap.width() as usize;
+        let canvas = tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height()).unwrap();
+        let pixels = pixmap.data_mut();
+        if let Some(rect) = rect.intersect(&canvas) {
+            let stride = width * 4;
+            let top = rect.top() as usize * stride;
+            let bottom = rect.bottom() as usize * stride;
+            pixels[..top].fill(0);
+            pixels[bottom..].fill(0);
+            if rect.width() as usize != width {
+                let left = rect.left() as usize * 4;
+                let right = rect.right() as usize * 4;
+                for row in pixels[top..bottom].chunks_exact_mut(stride) {
+                    row[..left].fill(0);
+                    row[right..].fill(0);
+                }
+            }
+        } else {
+            pixels.fill(0);
+        }
+        return;
+    }
     let clip_pixmap = cache
         .with_subpixmap_cache(
             clip,
@@ -35,20 +77,12 @@ pub fn apply(
         )
         .expect("failed to allocate pixmap for clip");
 
-    if let Some(clip) = clip.clip_path() {
-        // here we are handling the recurision on self, and while we hold the reference to the
-        // cache lru instance this will OVERWRITE the existing pixmpa or cache entry
-        apply(
-            clip,
-            transform,
-            pixmap,
-            &mut SvgrCache::none(),
-            &PixmapPool::new(),
-        );
-    }
-
+    // Finish reading the layer before a nested clip reuses the cache or pool.
     let mut mask = tiny_skia::Mask::from_pixmap(clip_pixmap.as_ref(), tiny_skia::MaskType::Alpha);
     mask.invert();
+    if let Some(clip) = clip.clip_path() {
+        apply(clip, transform, pixmap, cache, pixmap_pool);
+    }
     pixmap.apply_mask(&mask);
 }
 
