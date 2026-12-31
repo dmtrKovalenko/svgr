@@ -12,6 +12,7 @@ use usvgr::fontdb;
 #[rustfmt::skip]
 mod render;
 
+mod cache;
 mod extra;
 
 const IMAGE_SIZE: u32 = 300;

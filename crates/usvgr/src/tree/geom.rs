@@ -5,6 +5,7 @@
 use strict_num::ApproxEqUlps;
 pub use tiny_skia_path::{NonZeroRect, Rect, Size, Transform};
 
+use crate::hashers::impl_hash;
 use crate::{Align, AspectRatio};
 
 /// Approximate zero equality comparisons.
@@ -55,14 +56,7 @@ pub struct ViewBox {
     pub aspect: AspectRatio,
 }
 
-impl std::hash::Hash for ViewBox {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        use crate::hashers::CustomHash;
-
-        self.rect.custom_hash(state);
-        self.aspect.hash(state);
-    }
-}
+impl_hash!(struct ViewBox { rect, aspect });
 
 impl ViewBox {
     /// Converts `viewBox` into `Transform`.

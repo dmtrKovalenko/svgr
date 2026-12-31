@@ -7,6 +7,7 @@ use std::sync::Arc;
 use strict_num::NonZeroPositiveF32;
 pub use svgrtypes::FontFamily;
 
+use crate::hashers::impl_hash;
 #[cfg(feature = "text")]
 use crate::layout::Span;
 use crate::{
@@ -95,12 +96,7 @@ impl PartialEq for FontVariation {
 
 impl Eq for FontVariation {}
 
-impl std::hash::Hash for FontVariation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.tag.hash(state);
-        self.value.to_bits().hash(state);
-    }
-}
+impl_hash!(struct FontVariation { tag, value });
 
 /// A font style property.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -295,16 +291,14 @@ pub enum BaselineShift {
     Number(f32),
 }
 
-impl std::hash::Hash for BaselineShift {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            BaselineShift::Baseline => 0.hash(state),
-            BaselineShift::Subscript => 1.hash(state),
-            BaselineShift::Superscript => 2.hash(state),
-            BaselineShift::Number(v) => (3 + v.to_bits()).hash(state),
-        }
+impl_hash!(
+    enum BaselineShift {
+        Baseline,
+        Subscript,
+        Superscript,
+        Number(value),
     }
-}
+);
 
 impl Default for BaselineShift {
     #[inline]
@@ -420,29 +414,11 @@ pub struct TextSpan {
     pub(crate) length_adjust: LengthAdjust,
 }
 
-impl std::hash::Hash for TextSpan {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.start.hash(state);
-        self.end.hash(state);
-        self.fill.hash(state);
-        self.stroke.hash(state);
-        self.paint_order.hash(state);
-        self.font.hash(state);
-        self.font_size.hash(state);
-        self.small_caps.hash(state);
-        self.apply_kerning.hash(state);
-        self.font_optical_sizing.hash(state);
-        self.decoration.hash(state);
-        self.dominant_baseline.hash(state);
-        self.alignment_baseline.hash(state);
-        self.baseline_shift.hash(state);
-        self.visibility.hash(state);
-        self.letter_spacing.to_bits().hash(state);
-        self.word_spacing.to_bits().hash(state);
-        self.text_length.map(|f| f.to_bits()).hash(state);
-        self.length_adjust.hash(state);
-    }
-}
+impl_hash!(struct TextSpan {
+    start, end, fill, stroke, paint_order, font, font_size, small_caps, apply_kerning,
+    font_optical_sizing, decoration, dominant_baseline, alignment_baseline, baseline_shift,
+    visibility, letter_spacing, word_spacing, text_length, length_adjust,
+});
 
 impl TextSpan {
     /// A span start in bytes.
@@ -578,15 +554,7 @@ pub struct TextPath {
     pub(crate) path: Arc<tiny_skia_path::Path>,
 }
 
-impl std::hash::Hash for TextPath {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        use crate::hashers::CustomHash;
-
-        self.id.hash(state);
-        self.start_offset.to_bits().hash(state);
-        self.path.custom_hash(state);
-    }
-}
+impl_hash!(struct TextPath { id, start_offset, path });
 
 impl TextPath {
     /// Element's ID.
@@ -633,16 +601,7 @@ pub struct TextChunk {
     pub(crate) text: String,
 }
 
-impl std::hash::Hash for TextChunk {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.x.map(|f| f.to_bits()).hash(state);
-        self.y.map(|f| f.to_bits()).hash(state);
-        self.anchor.hash(state);
-        self.spans.hash(state);
-        self.text_flow.hash(state);
-        self.text.hash(state);
-    }
-}
+impl_hash!(struct TextChunk { x, y, anchor, spans, text_flow, text });
 
 impl TextChunk {
     /// An absolute X axis offset.
@@ -710,38 +669,14 @@ pub struct Text {
     pub(crate) layouted: Vec<Span>,
 }
 
-impl std::hash::Hash for Text {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        use crate::hashers::CustomHash;
-
-        self.id.hash(state);
-        self.rendering_mode.hash(state);
-        self.dx
-            .iter()
-            .map(|x| x.to_bits())
-            .collect::<Vec<_>>()
-            .hash(state);
-        self.dy
-            .iter()
-            .map(|y| y.to_bits())
-            .collect::<Vec<_>>()
-            .hash(state);
-        self.rotate
-            .iter()
-            .map(|y| y.to_bits())
-            .collect::<Vec<_>>()
-            .hash(state);
-
-        self.writing_mode.hash(state);
-        self.chunks.hash(state);
-        self.abs_transform.custom_hash(state);
-        self.bounding_box.custom_hash(state);
-        self.abs_bounding_box.custom_hash(state);
-        self.stroke_bounding_box.custom_hash(state);
-        self.abs_stroke_bounding_box.custom_hash(state);
-        self.flattened.hash(state);
-    }
-}
+impl_hash!(struct Text {
+    id, rendering_mode, dx, dy, rotate, writing_mode, chunks, abs_transform, bounding_box,
+    abs_bounding_box, stroke_bounding_box, abs_stroke_bounding_box, flattened,
+} skip {
+    static_hash, // identifies the source of the text, not its resolved content
+    #[cfg(feature = "text")]
+    layouted, // `flattened` has its outlines
+});
 
 impl Text {
     /// Element's ID.

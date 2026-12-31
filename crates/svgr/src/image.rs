@@ -79,7 +79,7 @@ fn render_vector(
     pixmap_pool: &crate::cache::PixmapPool,
 ) -> Option<()> {
     let sub_pixmap = cache.with_subpixmap_cache(
-        &original_href,
+        &(original_href, view_box),
         transform,
         pixmap_pool,
         IntSize::from_wh(pixmap.width(), pixmap.height()).unwrap(),
