@@ -110,44 +110,40 @@ impl PixmapExt for tiny_skia::Pixmap {
     }
 
     fn into_srgb(&mut self) {
-        convert_premultiplied(self.data_mut().as_rgba_mut(), LINEAR_RGB_TO_SRGB_TABLE);
+        convert_premultiplied(self.data_mut().as_rgba_mut(), &TO_SRGB);
     }
 
     fn into_linear_rgb(&mut self) {
-        convert_premultiplied(self.data_mut().as_rgba_mut(), SRGB_TO_LINEAR_RGB_TABLE);
+        convert_premultiplied(self.data_mut().as_rgba_mut(), &TO_LINEAR);
     }
 }
 
-/// Demultiplies, maps every color channel through `table` and multiplies again in a single
-/// pass. Same results as running `demultiply_alpha`, the table and `multiply_alpha` one
-/// after another.
-fn convert_premultiplied(data: &mut [RGBA8], table: &[u8; 256]) {
-    for p in data {
-        match p.a {
-            // demultiplying by zero yields 0 (or 255 for invalid input), multiplying back
-            // by zero makes every channel 0
-            0 => {
-                p.r = 0;
-                p.g = 0;
-                p.b = 0;
-            }
-            // demultiplying and multiplying by 1.0 keeps the value
-            255 => {
-                p.r = table[p.r as usize];
-                p.g = table[p.g as usize];
-                p.b = table[p.b as usize];
-            }
-            alpha => {
-                let a = alpha as f32 / 255.0;
-                let convert = |c: u8| {
-                    let demultiplied = (c as f32 / a + 0.5) as u8;
-                    (table[demultiplied as usize] as f32 * a + 0.5) as u8
-                };
-                p.r = convert(p.r);
-                p.g = convert(p.g);
-                p.b = convert(p.b);
-            }
+/// Each direction has only 256 x 256 possible (alpha, channel) pairs.
+type PremultipliedTable = [[u8; 256]; 256];
+
+static TO_LINEAR: std::sync::LazyLock<PremultipliedTable> =
+    std::sync::LazyLock::new(|| premultiplied_table(SRGB_TO_LINEAR_RGB_TABLE));
+static TO_SRGB: std::sync::LazyLock<PremultipliedTable> =
+    std::sync::LazyLock::new(|| premultiplied_table(LINEAR_RGB_TO_SRGB_TABLE));
+
+fn premultiplied_table(table: &[u8; 256]) -> PremultipliedTable {
+    let mut result = [[0; 256]; 256];
+    for (alpha, row) in result.iter_mut().enumerate().skip(1) {
+        let a = alpha as f32 / 255.0;
+        for (c, out) in row.iter_mut().enumerate() {
+            let demultiplied = (c as f32 / a + 0.5) as u8;
+            *out = (table[demultiplied as usize] as f32 * a + 0.5) as u8;
         }
+    }
+    result
+}
+
+fn convert_premultiplied(data: &mut [RGBA8], table: &PremultipliedTable) {
+    for p in data {
+        let row = &table[p.a as usize];
+        p.r = row[p.r as usize];
+        p.g = row[p.g as usize];
+        p.b = row[p.b as usize];
     }
 }
 
@@ -535,7 +531,12 @@ fn apply_inner(
             }
         }?;
 
-        if region != subregion {
+        let fills_region = result.width() == region.width() && result.height() == region.height();
+        if subregion != region && fills_region && subregion.contains(&region) {
+            // Nothing in the allocated buffer needs clearing. Retain the
+            // original primitive region for subsequent feTile/feOffset.
+            result.region = subregion;
+        } else if subregion != region {
             // Clip result.
 
             // TODO: explain
@@ -686,7 +687,7 @@ fn apply_drop_shadow(
         resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts)
     {
         if use_box_blur {
-            box_blur::apply(std_dx, std_dy, shadow_pixmap.as_image_ref_mut());
+            box_blur::apply(std_dx, std_dy, shadow_pixmap.as_image_ref_mut(), true);
         } else {
             iir_blur::apply(std_dx, std_dy, shadow_pixmap.as_image_ref_mut());
         }
@@ -746,7 +747,12 @@ fn apply_blur(
     let mut pixmap = input.into_color_space(cs)?.take()?;
 
     if use_box_blur {
-        box_blur::apply(std_dx, std_dy, pixmap.as_image_ref_mut());
+        box_blur::apply(
+            std_dx,
+            std_dy,
+            pixmap.as_image_ref_mut(),
+            matches!(fe.input(), usvgr::filter::Input::SourceAlpha),
+        );
     } else {
         iir_blur::apply(std_dx, std_dy, pixmap.as_image_ref_mut());
     }
@@ -824,6 +830,34 @@ fn apply_composite(
     use usvgr::filter::CompositeOperator as Operator;
 
     let input1 = input1.into_color_space(cs)?;
+    // Source-in and source-out need only the second input's alpha.
+    // Color space conversion of the mask cannot affect that channel.
+    if matches!(fe.operator(), Operator::In | Operator::Out)
+        && input1.width() == region.width()
+        && input1.height() == region.height()
+        && input2.width() == region.width()
+        && input2.height() == region.height()
+    {
+        let mut pixels = input1.take()?;
+        let invert = if matches!(fe.operator(), Operator::Out) {
+            255
+        } else {
+            0
+        };
+        for (src, mask) in pixels
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(input2.as_ref().data().as_chunks::<4>().0)
+        {
+            let alpha = u32::from(mask[3] ^ invert);
+            for ch in src {
+                *ch = crate::blit::div255(u32::from(*ch) * alpha) as u8;
+            }
+        }
+        return Ok(Image::from_image(pixels, cs));
+    }
     let input2 = input2.into_color_space(cs)?;
 
     let mut pixmap = pixmap_pool
@@ -1061,6 +1095,22 @@ fn apply_color_matrix(
 ) -> Result<Image, Error> {
     let mut pixmap = input.into_color_space(cs)?.take()?;
 
+    // SVG glow and shadow matrices often use only the input alpha. Evaluate
+    // all possible outputs once, with the same color rounding as the slow path.
+    if let usvgr::filter::ColorMatrixKind::Matrix(m) = fe.kind() {
+        if pixmap.data().len() >= 4 * 256
+            && m.as_chunks::<5>().0.iter().all(|row| row[..3] == [0.0; 3])
+        {
+            let mut colors = std::array::from_fn::<_, 256, _>(|i| RGBA8::new(0, 0, 0, i as u8));
+            color_matrix::apply(fe.kind(), ImageRefMut::new(256, 1, &mut colors));
+            multiply_alpha(&mut colors);
+            for pixel in pixmap.data_mut().as_rgba_mut() {
+                *pixel = colors[pixel.a as usize];
+            }
+            return Ok(Image::from_image(pixmap, cs));
+        }
+    }
+
     demultiply_alpha(pixmap.data_mut().as_rgba_mut());
     color_matrix::apply(fe.kind(), pixmap.as_image_ref_mut());
     multiply_alpha(pixmap.data_mut().as_rgba_mut());
@@ -1268,6 +1318,13 @@ fn transform_light_source(
 fn apply_to_canvas(input: Image, pixmap: &mut tiny_skia::Pixmap) -> Result<(), Error> {
     let input = input.into_color_space(usvgr::filter::ColorInterpolation::SRGB)?;
 
+    // Most results already have the right dimensions and uniquely own their
+    // buffer. Move it instead of clearing and compositing an entire canvas.
+    if input.width() == pixmap.width() && input.height() == pixmap.height() {
+        *pixmap = input.take()?;
+        clear_transparent(pixmap);
+        return Ok(());
+    }
     pixmap.fill(tiny_skia::Color::TRANSPARENT);
     pixmap.fast_draw_pixmap(
         0,
@@ -1279,6 +1336,55 @@ fn apply_to_canvas(input: Image, pixmap: &mut tiny_skia::Pixmap) -> Result<(), E
     );
 
     Ok(())
+}
+
+/// Conservative reach of all intermediates of a filter that preserves
+/// transparent black. A box blur has finite support. Adding the radii of
+/// *all* passes also covers filter graphs with branches. Unbounded sources,
+/// IIR filters, custom primitive regions and unknown operations opt out.
+pub(crate) fn padding(filter: &usvgr::filter::Filter, ts: usvgr::Transform) -> Option<(i32, i32)> {
+    use usvgr::filter::{ColorMatrixKind, CompositeOperator, Kind};
+
+    // Pure blur layers may be cached across fractional translations. Keep
+    // their unclipped region so eligibility for that cache stays unchanged.
+    if filter
+        .primitives()
+        .iter()
+        .all(|p| matches!(p.kind(), Kind::GaussianBlur(_)))
+    {
+        return None;
+    }
+    let (mut x, mut y) = (0i32, 0i32);
+    for primitive in filter.primitives() {
+        if primitive.rect() != filter.rect() {
+            return None;
+        }
+        match primitive.kind() {
+            Kind::GaussianBlur(fe) => {
+                if let Some((sx, sy, boxed)) =
+                    resolve_std_dev(fe.std_dev_x().get(), fe.std_dev_y().get(), ts)
+                {
+                    if !boxed {
+                        return None;
+                    }
+                    x = x.checked_add(box_blur::radius(sx as f32)?)?;
+                    y = y.checked_add(box_blur::radius(sy as f32)?)?;
+                }
+            }
+            Kind::Offset(fe) if fe.dx() == 0.0 && fe.dy() == 0.0 => {}
+            Kind::Flood(fe) if fe.opacity().get() == 0.0 => {}
+            Kind::ColorMatrix(fe) => {
+                if matches!(fe.kind(), ColorMatrixKind::Matrix(m) if m[19] != 0.0) {
+                    return None;
+                }
+            }
+            Kind::Composite(fe)
+                if !matches!(fe.operator(), CompositeOperator::Arithmetic { .. }) => {}
+            Kind::Blend(_) | Kind::Merge(_) => {}
+            _ => return None,
+        }
+    }
+    Some((x, y))
 }
 
 /// Calculates Gaussian blur sigmas for the current world transform.
@@ -1322,8 +1428,8 @@ mod color_space_tests {
     fn fused_conversion_matches_separate_passes() {
         let mut pixels = Vec::new();
         for a in 0..=255u8 {
-            for c in (0..=a).step_by(3) {
-                pixels.push(RGBA8::new(c, a - c / 2, c / 3, a));
+            for c in 0..=255 {
+                pixels.push(RGBA8::new(c, 255 - c, c / 3, a));
             }
         }
         // invalid premultiplied values must behave the same too
@@ -1331,14 +1437,8 @@ mod color_space_tests {
         pixels.push(RGBA8::new(255, 255, 255, 3));
 
         for (fused_table, separate) in [
-            (
-                SRGB_TO_LINEAR_RGB_TABLE,
-                into_linear_rgb as fn(&mut [RGBA8]),
-            ),
-            (
-                LINEAR_RGB_TO_SRGB_TABLE,
-                from_linear_rgb as fn(&mut [RGBA8]),
-            ),
+            (&*TO_LINEAR, into_linear_rgb as fn(&mut [RGBA8])),
+            (&*TO_SRGB, from_linear_rgb as fn(&mut [RGBA8])),
         ] {
             let mut expected = pixels.clone();
             demultiply_alpha(&mut expected);

@@ -232,7 +232,7 @@ fn layer_bounds(
     let (bounds, visible) = if group.filters().is_empty() {
         (expand_layer_bbox(bbox)?, clip_bounds(group, transform))
     } else {
-        (filter_ibbox(bbox)?, None)
+        (filter_ibbox(bbox)?, filter_bounds(group, transform))
     };
     let Some(visible) = visible else {
         return Some(bounds);
@@ -318,6 +318,100 @@ fn is_pattern_layer(group: &usvgr::Group) -> bool {
         }
         _ => false,
     }
+}
+
+/// The area that has to stay in a cropped layer to draw `group` like in a larger one: with
+/// the control points of curves, as tiny-skia subdivides a path that does not fit the
+/// canvas differently. `None` for content that can draw outside of its bounding box.
+fn uncut_bounds(group: &usvgr::Group, transform: tiny_skia::Transform) -> Option<tiny_skia::Rect> {
+    let mut bounds: Option<tiny_skia::Rect> = None;
+    for node in group.children() {
+        let (rect, transform) = match node {
+            usvgr::Node::Path(path) => (path_bounds(path)?, transform),
+            usvgr::Node::FastShape(shape) => (path_bounds(shape.path())?, transform),
+            // The glyphs. Other groups can have filters of their own.
+            usvgr::Node::Text(text) => {
+                let glyphs = text.flattened();
+                let transform = transform.pre_concat(glyphs.transform());
+                (
+                    glyph_bounds(glyphs, transform)?,
+                    tiny_skia::Transform::identity(),
+                )
+            }
+            // A sliced image is larger than its view box, and an embedded SVG can be.
+            usvgr::Node::Image(image)
+                if matches!(image.kind(), usvgr::ImageKind::DATA(_))
+                    && !image.view_box().aspect.slice =>
+            {
+                (image.view_box().rect.to_rect(), transform)
+            }
+            usvgr::Node::Image(_) | usvgr::Node::Group(_) => return None,
+        };
+        bounds = join(bounds, rect.transform(transform)?);
+    }
+    bounds
+}
+
+fn glyph_bounds(group: &usvgr::Group, transform: tiny_skia::Transform) -> Option<tiny_skia::Rect> {
+    if !is_precise(transform) {
+        return None;
+    }
+    let mut bounds: Option<tiny_skia::Rect> = None;
+    for node in group.children() {
+        let rect = match node {
+            usvgr::Node::Path(path) => path_bounds(path)?.transform(transform)?,
+            usvgr::Node::Group(group) if !group.should_isolate() => {
+                glyph_bounds(group, transform.pre_concat(group.transform()))?
+            }
+            _ => return None,
+        };
+        bounds = join(bounds, rect);
+    }
+    bounds
+}
+
+/// `None` for dashes, the stroke bounding box does not include their caps.
+fn path_bounds(path: &usvgr::Path) -> Option<tiny_skia::Rect> {
+    let bounds = path.data().bounds();
+    let Some(stroke) = path.stroke() else {
+        return Some(bounds);
+    };
+    if stroke.dasharray().is_some() {
+        return None;
+    }
+    // The outline of a curve has control points outside of the stroke. The bounding box is
+    // of an unscaled path, which can lack the miters of short segments.
+    let reach = stroke.width().get() * (stroke.miterlimit().get() / 2.0).max(2.0);
+    join(bounds.outset(reach, reach), path.stroke_bounding_box())
+}
+
+fn join(a: Option<tiny_skia::Rect>, b: tiny_skia::Rect) -> Option<tiny_skia::Rect> {
+    let Some(a) = a else {
+        return Some(b);
+    };
+    tiny_skia::Rect::from_ltrb(
+        a.left().min(b.left()),
+        a.top().min(b.top()),
+        a.right().max(b.right()),
+        a.bottom().max(b.bottom()),
+    )
+}
+
+/// Some filters specify a canvas-sized region even for small inputs.
+fn filter_bounds(
+    group: &usvgr::Group,
+    transform: tiny_skia::Transform,
+) -> Option<tiny_skia::IntRect> {
+    let [filter] = group.filters() else {
+        return None;
+    };
+    // They are applied to the filtered layer and can have curves too.
+    if group.clip_path().is_some() || group.mask().is_some() {
+        return None;
+    }
+    let (pad_x, pad_y) = crate::filter::padding(filter, transform)?;
+    let source = uncut_bounds(group, transform)?.to_non_zero_rect()?;
+    expand_layer_bbox(source)?.make_outset(pad_x, pad_y)
 }
 
 /// Render a static group to a sub-pixmap and cache it
@@ -438,7 +532,11 @@ fn render_isolated_group(
         tiny_skia::Transform::from_translate(-(final_ibbox.x() as f32), -(final_ibbox.y() as f32))
             .pre_concat(final_transform);
 
-    if !group.filters().is_empty() && final_ibbox == unclipped_ibbox && cache.layers.is_some() {
+    if !group.filters().is_empty()
+        && final_ibbox == unclipped_ibbox
+        && cache.layers.is_some()
+        && crate::cache::LayerCache::admits(final_ibbox.size())
+    {
         if let Some(key) = layer_cache_key(group, final_transform) {
             return render_layer_cached(
                 group,
@@ -704,6 +802,96 @@ mod tests {
         let cropped = super::layer_bounds(group, ts).unwrap();
         assert_eq!((cropped.left(), cropped.top()), (full.left(), full.top()));
         assert!(cropped.right() < full.right() && cropped.bottom() < full.bottom());
+    }
+
+    fn render(svg: &str) -> tiny_skia::Pixmap {
+        let tree = usvgr::Tree::from_str(
+            svg,
+            &usvgr::Options::default(),
+            #[cfg(feature = "text")]
+            &usvgr::fontdb::Database::new(),
+        )
+        .unwrap();
+        let size = tree.size().to_int_size();
+        let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
+        let ctx = crate::Context::new_from_pixmap(&pixmap);
+        crate::render(
+            &tree,
+            tiny_skia::Transform::identity(),
+            &mut pixmap.as_mut(),
+            &mut crate::SvgrCache::none(),
+            &crate::PixmapPool::new(),
+            &ctx,
+        );
+        pixmap
+    }
+
+    #[test]
+    fn a_filtered_layer_includes_the_caps_of_dashes() {
+        let pixmap = render(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120">
+            <filter id="f" filterUnits="userSpaceOnUse" width="120" height="120"><feOffset/></filter>
+            <path d="M20 20 L60 60 L20 100" fill="none" stroke="red" stroke-width="20"
+                stroke-linejoin="bevel" stroke-linecap="square" stroke-dasharray="56 200"
+                filter="url(#f)"/>
+        </svg>"##,
+        );
+        assert_eq!(pixmap.pixel(71, 59).unwrap().alpha(), 255);
+    }
+
+    #[test]
+    fn a_filter_clears_what_is_outside_of_a_primitive() {
+        let pixmap = render(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120">
+            <filter id="a" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10">
+                <feGaussianBlur stdDeviation="0" width="12"/>
+            </filter>
+            <filter id="b" filterUnits="userSpaceOnUse" x="0" y="0" width="30" height="10">
+                <feOffset/>
+            </filter>
+            <rect width="30" height="10" filter="url(#a) url(#b)"/>
+        </svg>"##,
+        );
+        assert_eq!(pixmap.pixel(5, 5).unwrap().alpha(), 255);
+        assert_eq!(pixmap.pixel(20, 5).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn a_filter_keeps_the_miter_of_a_short_segment() {
+        let pixmap = render(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256">
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1" height="1">
+                <feOffset/>
+            </filter>
+            <path transform="scale(256)" filter="url(#f)" d="M.125 .5 H.5 L.49995 .50001"
+                fill="none" stroke="red" stroke-width=".0625" stroke-miterlimit="16"/>
+        </svg>"##,
+        );
+        assert_eq!(pixmap.pixel(170, 122).unwrap().alpha(), 255);
+    }
+
+    #[test]
+    fn a_filter_keeps_content_with_a_large_offset() {
+        let pixmap = render(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="69" height="48">
+            <filter id="f" filterUnits="userSpaceOnUse" x="268435200" y="24" width="384" height="16">
+                <feOffset/>
+            </filter>
+            <rect transform="translate(-268435456 0)" x="268435456" y="24" width="32" height="16"
+                filter="url(#f)"/>
+        </svg>"##,
+        );
+        assert_eq!(pixmap.pixel(36, 30).unwrap().alpha(), 255);
+    }
+
+    #[test]
+    fn a_huge_blur_does_not_panic() {
+        render(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120">
+            <filter id="f"><feGaussianBlur stdDeviation="2000000000"/></filter>
+            <rect width="16" height="16" filter="url(#f)"/>
+        </svg>"##,
+        );
     }
 
     #[test]

@@ -348,21 +348,26 @@ impl LayerCache {
         self.lru.get(&key)
     }
 
-    pub(crate) fn insert(&mut self, key: u64, layer: CachedLayer) {
-        let size = layer.pixmap.data().len();
-        if size > Self::MAX_BYTES / 8 {
-            return;
-        }
+    /// Whether a layer is small enough to be kept.
+    pub(crate) fn admits(size: IntSize) -> bool {
+        PixmapPool::data_len_for_size(size).is_some_and(|len| len <= Self::MAX_BYTES / 8)
+    }
 
-        self.bytes += size;
+    /// The buffer of a layer can come from the pool, which rounds the size up.
+    fn memory(layer: &CachedLayer) -> usize {
+        PixmapPool::allocation_len(layer.pixmap.data().len())
+    }
+
+    pub(crate) fn insert(&mut self, key: u64, layer: CachedLayer) {
+        self.bytes += Self::memory(&layer);
         if let Some(replaced) = self.lru.put(key, layer) {
-            self.bytes -= replaced.pixmap.data().len();
+            self.bytes -= Self::memory(&replaced);
         }
         while self.bytes > Self::MAX_BYTES {
             let Some((_, evicted)) = self.lru.pop_lru() else {
                 break;
             };
-            self.bytes -= evicted.pixmap.data().len();
+            self.bytes -= Self::memory(&evicted);
         }
     }
 }
