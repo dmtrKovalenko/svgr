@@ -319,7 +319,6 @@ impl Raster<'_> {
 
         let path = tiny_skia::PathBuilder::from_rect(self.rect).transform(transform)?;
         let bounds = path.bounds();
-        let visible = tiny_skia::Rect::from_xywh(0.0, 0.0, width, height)?.intersect(&bounds)?;
         // Moving a path that is clipped to the canvas changes how its edges round. One that
         // is inside moves towards zero, which is exact.
         let inside = bounds.left() >= 1.0
@@ -338,10 +337,9 @@ impl Raster<'_> {
         };
         // Looking for the pixels of a thin diagonal or a barely visible image costs more
         // than drawing them.
-        let determinant = transform.sx * transform.sy - transform.kx * transform.ky;
-        let area = (self.rect.width() * self.rect.height() * determinant.abs())
-            .min(visible.width() * visible.height());
-        if area < bounds.width() as f32 * bounds.height() as f32 / 16.0 {
+        if visible_area(self.rect, transform, width, height)
+            < bounds.width() as f32 * bounds.height() as f32 / 16.0
+        {
             return None;
         }
 
@@ -693,6 +691,54 @@ thread_local! {
     static REDUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The area of the transformed `rect` that is on the canvas.
+fn visible_area(
+    rect: tiny_skia::Rect,
+    transform: tiny_skia::Transform,
+    width: f32,
+    height: f32,
+) -> f32 {
+    let mut points = [
+        tiny_skia::Point::from_xy(rect.left(), rect.top()),
+        tiny_skia::Point::from_xy(rect.right(), rect.top()),
+        tiny_skia::Point::from_xy(rect.right(), rect.bottom()),
+        tiny_skia::Point::from_xy(rect.left(), rect.bottom()),
+    ];
+    transform.map_points(&mut points);
+    // Cut the shape at each side of the canvas. Every cut adds at most one corner.
+    let mut shape: Vec<(f32, f32)> = points.iter().map(|p| (p.x, p.y)).collect();
+    let sides: [fn(f32, f32, f32, f32) -> f32; 4] = [
+        |x, _, _, _| x,
+        |_, y, _, _| y,
+        |x, _, width, _| width - x,
+        |_, y, _, height| height - y,
+    ];
+    for inside in sides {
+        let mut cut = Vec::with_capacity(8);
+        for (i, &b) in shape.iter().enumerate() {
+            let a = shape[(i + shape.len() - 1) % shape.len()];
+            let (da, db) = (
+                inside(a.0, a.1, width, height),
+                inside(b.0, b.1, width, height),
+            );
+            if (da < 0.0) != (db < 0.0) {
+                let t = da / (da - db);
+                cut.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+            if db >= 0.0 {
+                cut.push(b);
+            }
+        }
+        shape = cut;
+    }
+    let mut area = 0.0;
+    for (i, b) in shape.iter().enumerate() {
+        let a = shape[(i + shape.len() - 1) % shape.len()];
+        area += a.0 * b.1 - b.0 * a.1;
+    }
+    area.abs() / 2.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -861,6 +907,31 @@ mod tests {
             let transform = Transform::from_row(-1.0, 0.0, 0.0, 1.0, tx, 0.0);
             let result = raster.draw_transformed(&mut canvas, transform, None);
             assert_eq!(result.is_some(), drawn);
+        }
+    }
+
+    #[test]
+    fn the_visible_area_is_cut_at_the_canvas() {
+        use tiny_skia::Transform;
+
+        let corner = Transform::from_row(1.0, 1.0, -1.0, 1.0, -1152.0, -3200.0);
+        for (size, transform, expected) in [
+            (100.0, Transform::from_translate(10.0, 10.0), 10000.0),
+            (100.0, Transform::from_translate(-50.0, 2110.0), 2500.0),
+            (
+                9000.0,
+                Transform::from_translate(-9.0, -9.0),
+                3840.0 * 2160.0,
+            ),
+            // Only the bounding box is over the canvas.
+            (2048.0, corner, 0.0),
+        ] {
+            let rect = tiny_skia::Rect::from_xywh(0.0, 0.0, size, size).unwrap();
+            let area = visible_area(rect, transform, 3840.0, 2160.0);
+            assert!(
+                (area - expected).abs() <= expected * 1e-5,
+                "{area} {expected}"
+            );
         }
     }
 
