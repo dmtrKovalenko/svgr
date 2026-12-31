@@ -201,7 +201,10 @@ impl FontResolver<'_> {
 /// Whether the face is a "last resort" font, which has a placeholder glyph for every code point.
 fn is_last_resort_font(face: &fontdb::FaceInfo) -> bool {
     face.post_script_name.contains("LastResort")
-        || face.families.iter().any(|(name, _)| name.contains("LastResort"))
+        || face
+            .families
+            .iter()
+            .any(|(name, _)| name.contains("LastResort"))
 }
 
 impl std::fmt::Debug for FontResolver<'_> {

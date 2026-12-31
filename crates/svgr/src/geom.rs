@@ -29,6 +29,12 @@ pub(crate) fn pixel_rect(
         return None;
     }
     let rect = as_rect(path)?.transform(transform)?;
+    // tiny-skia does not draw a path that is too large for its fixed point edges.
+    const LIMIT: f32 = (1 << 20) as f32;
+    if rect.left() < -LIMIT || rect.top() < -LIMIT || rect.right() > LIMIT || rect.bottom() > LIMIT
+    {
+        return None;
+    }
     // Cast then check the round trip. Rect::round() can shift an already
     // integral negative edge toward zero (for instance a clipped left edge).
     let pixels = tiny_skia::IntRect::from_ltrb(

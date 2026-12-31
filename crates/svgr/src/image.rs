@@ -177,6 +177,14 @@ pub fn draw_raster(
         && device.ty >= 0.0
         && device.tx <= pixmap.width() as f32
         && device.ty <= pixmap.height() as f32
+        // Far away from the origin the edges round differently.
+        && rect.to_rect().transform(transform)
+            == tiny_skia::Rect::from_xywh(
+                device.tx,
+                device.ty,
+                raster.width() as f32,
+                raster.height() as f32,
+            )
     {
         pixmap.fast_draw_pixmap(
             device.tx as i32,
@@ -296,7 +304,17 @@ impl Raster<'_> {
         }
         let canvas =
             tiny_skia::Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)?;
-        let mut bounds = self.rect.transform(transform)?.intersect(&canvas)?;
+        let bounds = self.rect.transform(transform)?;
+        // tiny-skia does not draw a path that is too large for its fixed point edges.
+        const LIMIT: f32 = (1 << 20) as f32;
+        if bounds.left() < -LIMIT
+            || bounds.top() < -LIMIT
+            || bounds.right() > LIMIT
+            || bounds.bottom() > LIMIT
+        {
+            return None;
+        }
+        let mut bounds = bounds.intersect(&canvas)?;
         if let Some(clip) = self.clip {
             bounds = bounds.intersect(&clip.transform(transform)?)?;
         }
