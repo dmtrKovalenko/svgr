@@ -10,6 +10,9 @@ use super::{
 };
 use crate::blit::div255;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 type Palette = [RGBA8; 256];
 
 pub(super) fn drop_colors(fe: &usvgr::filter::DropShadow, cs: ColorInterpolation) -> Palette {
@@ -188,10 +191,19 @@ pub(super) fn apply(filter: &Filter, ts: Transform, source: &mut Pixmap) -> Opti
     for p in top {
         over(p, 0);
     }
+    #[cfg(target_arch = "x86_64")]
+    let vectorized = std::is_x86_feature_detected!("avx2");
     for (row, mask) in rows.chunks_exact_mut(width).zip(alpha.chunks_exact(width)) {
         let (left, pixels) = row.split_at_mut(dx);
         for p in left {
             over(p, 0);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if vectorized {
+            // SAFETY: AVX2 was detected above. The function uses checked
+            // slices and hands mixed-alpha blocks and the tail back to over.
+            unsafe { avx2::row(pixels, mask, &background, linear, &over) };
+            continue;
         }
         for (p, a) in pixels.iter_mut().zip(mask) {
             over(p, *a);
@@ -203,6 +215,36 @@ pub(super) fn apply(filter: &Filter, ts: Transform, source: &mut Pixmap) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vectorized_palette_matches_all_opaque_colors_and_mask_values() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let background: Palette = std::array::from_fn(|i| RGBA8::new(i as u8, 0, 0, 255));
+        let over = |src: &mut RGBA8, mask: u8| {
+            if src.a == 0 {
+                *src = background[mask as usize];
+            } else {
+                convert_premultiplied(std::slice::from_mut(src), &TO_LINEAR);
+                convert_premultiplied(std::slice::from_mut(src), &TO_SRGB);
+            }
+        };
+        let mut src: Vec<_> = (0..=255)
+            .map(|i| RGBA8::new(i, 255 - i, i ^ 23, 255))
+            .collect();
+        src.resize(521, RGBA8::default());
+        src[514] = RGBA8::new(22, 40, 91, 135);
+        let mask: Vec<_> = (0..src.len()).map(|i| i as u8).collect();
+        let mut reference = src.clone();
+        for (pixel, &a) in reference.iter_mut().zip(&mask) {
+            over(pixel, a);
+        }
+        // SAFETY: checked above.
+        unsafe { avx2::row(&mut src, &mask, &background, true, &over) };
+        assert_eq!(src, reference);
+    }
 
     #[test]
     fn fused_shadow_matches_generic_filter_graph() {
