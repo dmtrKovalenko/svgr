@@ -57,7 +57,8 @@ impl<HashBuilder: BuildHasher> LruCacheInternal<HashBuilder> {
         Some(Self {
             lru: LruCache::new(std::num::NonZeroUsize::new(lru_size)?),
             hash_builder,
-            recent: LruCache::new(std::num::NonZeroUsize::new(64).unwrap()),
+            // Enough for all layers of a frame that the cache can hold.
+            recent: LruCache::new(std::num::NonZeroUsize::new(lru_size.max(64))?),
             bytes: 0,
             max_bytes: DEFAULT_LRU_CACHE_MAX_BYTES,
         })

@@ -203,7 +203,13 @@ fn cached_background(
     }
     let (key, stops) = match fill.paint() {
         usvgr::Paint::LinearGradient(g) => ((Some(g), None), g.stops()),
-        usvgr::Paint::RadialGradient(g) => ((None, Some(g)), g.stops()),
+        // Outside of its cone a gradient with the focal circle not inside of the end
+        // circle is transparent.
+        usvgr::Paint::RadialGradient(g)
+            if (g.fx() - g.cx()).hypot(g.fy() - g.cy()) + g.fr().get() < g.r().get() =>
+        {
+            ((None, Some(g)), g.stops())
+        }
         _ => return None,
     };
     if stops.iter().any(|s| s.opacity() != usvgr::Opacity::ONE)
@@ -235,7 +241,9 @@ fn cached_background(
             .all(|p| p.alpha() == 255)
             .then_some(layer)
     })?;
-    pixmap.data_mut().copy_from_slice(background.data());
+    // The slice of a borrowed pixmap can be longer than its pixels.
+    let pixels = background.data();
+    pixmap.data_mut()[..pixels.len()].copy_from_slice(pixels);
     Some(())
 }
 
